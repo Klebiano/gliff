@@ -762,6 +762,8 @@ dependencies = [
  "hypr-input",
  "hypr-ipc",
  "hypr-wl",
+ "libc",
+ "rayon",
  "tokio",
  "tracing",
  "tracing-subscriber",

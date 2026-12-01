@@ -1219,32 +1219,39 @@ impl Session {
     }
 }
 
-/// The selected video pipeline: Vulkan compute and VA-API on the GPU, or
-/// OpenH264 on the CPU for machines without them.
+/// The selected video pipeline: Vulkan compute and VA-API on the GPU, V4L2 M2M
+/// stateful hardware H.264 encoder, or OpenH264 on the CPU.
 enum VideoTier {
     Gpu(Arc<Gpu>),
+    V4l2(PathBuf),
     Cpu,
 }
 
 impl VideoTier {
     /// Open the requested tier. In `Gpu` mode a machine without Vulkan
-    /// compute or a VA-API H.264 encoder falls back to the CPU instead of
-    /// failing; a GPU whose encoder cannot then be created falls back in
-    /// `VideoStart`, and one whose first encode fails in `encode_and_send`.
+    /// compute or a VA-API H.264 encoder tries a V4L2 M2M stateful H.264
+    /// encoder before falling back to OpenH264 on the CPU.
     fn open(mode: VideoMode, capture: CaptureMode, render_node: &std::path::Path) -> Self {
         if mode == VideoMode::Cpu {
             tracing::info!("using the CPU video pipeline as requested");
             return Self::Cpu;
         }
+        let try_v4l2 = || -> Self {
+            if let Some(dev) = crate::v4l2::probe_encoder() {
+                tracing::info!(device = %dev.display(), "using the V4L2 M2M H.264 video pipeline");
+                Self::V4l2(dev)
+            } else {
+                Self::Cpu
+            }
+        };
         if capture == CaptureMode::Shm {
-            // Only the CPU pipeline can read a wl_shm frame.
-            tracing::info!("using the CPU video pipeline for wl_shm capture");
-            return Self::Cpu;
+            tracing::info!("wl_shm capture requested; probing V4L2 M2M before CPU pipeline");
+            return try_v4l2();
         }
         if !render_node.exists() {
             // Hyper-V guests have only a display node and no render node.
-            tracing::warn!(render_node = %render_node.display(), "no render node; falling back to the CPU pipeline");
-            return Self::Cpu;
+            tracing::warn!(render_node = %render_node.display(), "no render node; probing V4L2 M2M before CPU pipeline");
+            return try_v4l2();
         }
         match Gpu::open(Some(render_node)) {
             Ok(gpu) if gpu.can_encode() => {
@@ -1258,12 +1265,12 @@ impl VideoTier {
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-                tracing::warn!(gpu = %gpu.name, %why, "no VA-API or Vulkan Video H.264 encoder; falling back to the CPU pipeline");
-                Self::Cpu
+                tracing::warn!(gpu = %gpu.name, %why, "no VA-API or Vulkan Video H.264 encoder; probing V4L2 M2M before CPU pipeline");
+                try_v4l2()
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no usable GPU; falling back to the CPU pipeline");
-                Self::Cpu
+                tracing::warn!(error = %e, "no usable GPU; probing V4L2 M2M before CPU pipeline");
+                try_v4l2()
             }
         }
     }
@@ -1271,13 +1278,14 @@ impl VideoTier {
     fn encoder_max(&self) -> Result<(u32, u32)> {
         match self {
             Self::Gpu(gpu) => Ok(Encoder::max_size(gpu)?),
+            Self::V4l2(_) => Ok(crate::v4l2::V4l2Encoder::MAX_SIZE),
             Self::Cpu => Ok(gliff_sw::Encoder::MAX_SIZE),
         }
     }
 
     fn pipeline(&self) -> VideoPipeline {
         match self {
-            Self::Gpu(_) => VideoPipeline::Gpu,
+            Self::Gpu(_) | Self::V4l2(_) => VideoPipeline::Gpu,
             Self::Cpu => VideoPipeline::Cpu,
         }
     }
@@ -1307,8 +1315,8 @@ impl VideoStart {
         // doubles the encode work, which the CPU pays for where the GPU
         // does not. A preference only applies when the client advertises
         // the mode.
-        let prefer_single =
-            cfg.low_bandwidth || (matches!(video, VideoTier::Cpu) && !cfg.full_chroma);
+        let prefer_single = cfg.low_bandwidth
+            || (matches!(video, VideoTier::Cpu | VideoTier::V4l2(_)) && !cfg.full_chroma);
         let chroma = if !caps.chroma.contains(&ChromaMode::Dual420)
             || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
         {
@@ -1355,6 +1363,7 @@ impl VideoStart {
 
 enum VideoEncoder {
     Gpu(Box<Encoder>),
+    V4l2(Box<crate::v4l2::V4l2Encoder>),
     Cpu(Box<gliff_sw::Encoder>),
 }
 
@@ -1365,6 +1374,11 @@ impl VideoEncoder {
                 gpu,
                 settings.clone(),
                 dual,
+            )?))),
+            VideoTier::V4l2(dev) => Ok(Self::V4l2(Box::new(crate::v4l2::V4l2Encoder::new(
+                dev,
+                settings.width,
+                settings.height,
             )?))),
             VideoTier::Cpu => Ok(Self::Cpu(Box::new(gliff_sw::Encoder::new(
                 gliff_sw::EncoderSettings {
@@ -1388,6 +1402,7 @@ impl VideoEncoder {
     fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
+            Self::V4l2(_) => {}
             Self::Cpu(enc) => {
                 let s = enc.settings();
                 if cpu_rebuild_due(
@@ -1440,6 +1455,27 @@ impl VideoEncoder {
                     frame.transform,
                     force_keyframe,
                 )?)
+            }
+            Self::V4l2(enc) => {
+                let t0 = Instant::now();
+                let image = frame.read_bgra()?;
+                tracing::debug!(
+                    read_us = t0.elapsed().as_micros(),
+                    "read the captured frame for V4L2"
+                );
+                let (w, h) = (stream.0 as usize, stream.1 as usize);
+                let pixels = if (image.width, image.height) == (w, h) {
+                    image.pixels
+                } else {
+                    gliff_proto::color::downscale_bgra(
+                        &image.pixels,
+                        image.width,
+                        image.height,
+                        w,
+                        h,
+                    )
+                };
+                enc.encode_bgra(&pixels, force_keyframe)
             }
             Self::Cpu(enc) => {
                 let t0 = Instant::now();
