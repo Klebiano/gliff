@@ -129,14 +129,20 @@ where
     let ladder = Ladder::new(START_LEVEL);
     let start_fps = ladder.level().fps_cap.min(MAX_FPS);
     let fps_cmd = start_fps;
-    let on_gpu = matches!(video, VideoTier::Gpu(_));
+    let fallback_tier = match &video {
+        VideoTier::Gpu(_) => Some("GPU"),
+        VideoTier::V4l2(_) => Some("V4L2 M2M"),
+        VideoTier::Cpu => None,
+    };
     let started = match VideoStart::open(video, &cfg, &caps, &output, fps_cmd) {
         Ok(start) => Ok(start),
-        Err(e) if on_gpu => {
-            tracing::warn!(error = %format!("{e:#}"), "cannot start the GPU video pipeline; falling back to the CPU pipeline");
-            VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
-        }
-        Err(e) => Err(e),
+        Err(e) => match fallback_tier {
+            Some(tier) => {
+                tracing::warn!(error = %format!("{e:#}"), "cannot start the {tier} video pipeline; falling back to the CPU pipeline");
+                VideoStart::open(VideoTier::Cpu, &cfg, &caps, &output, fps_cmd)
+            }
+            None => Err(e),
+        },
     };
     let VideoStart {
         video,
@@ -1313,16 +1319,30 @@ impl VideoStart {
     ) -> Result<Self> {
         // The CPU tier defaults to one 4:2:0 stream: dual-stream 4:4:4
         // doubles the encode work, which the CPU pays for where the GPU
-        // does not. A preference only applies when the client advertises
-        // the mode.
-        let prefer_single = cfg.low_bandwidth
-            || (matches!(video, VideoTier::Cpu | VideoTier::V4l2(_)) && !cfg.full_chroma);
-        let chroma = if !caps.chroma.contains(&ChromaMode::Dual420)
-            || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
-        {
+        // does not. The V4L2 tier only produces a single 4:2:0 stream, so it
+        // restricts to `Single420` when the client supports it (otherwise
+        // failing so startup falls back to CPU).
+        let chroma = if matches!(video, VideoTier::V4l2(_)) {
+            anyhow::ensure!(
+                caps.chroma.contains(&ChromaMode::Single420),
+                "V4L2 encoder only supports single-stream 4:2:0 chroma"
+            );
+            if cfg.full_chroma {
+                tracing::warn!(
+                    "V4L2 encoder does not support dual-stream 4:4:4; using single-stream 4:2:0"
+                );
+            }
             ChromaMode::Single420
         } else {
-            ChromaMode::Dual420
+            let prefer_single =
+                cfg.low_bandwidth || (matches!(video, VideoTier::Cpu) && !cfg.full_chroma);
+            if !caps.chroma.contains(&ChromaMode::Dual420)
+                || (prefer_single && caps.chroma.contains(&ChromaMode::Single420))
+            {
+                ChromaMode::Single420
+            } else {
+                ChromaMode::Dual420
+            }
         };
         let encoder_max = stream_limit(video.encoder_max().context("query encoder limits")?, caps)?;
         let stream = EncoderSettings::fit_extent(output.width, output.height, encoder_max);
@@ -1375,11 +1395,19 @@ impl VideoEncoder {
                 settings.clone(),
                 dual,
             )?))),
-            VideoTier::V4l2(dev) => Ok(Self::V4l2(Box::new(crate::v4l2::V4l2Encoder::new(
-                dev,
-                settings.width,
-                settings.height,
-            )?))),
+            VideoTier::V4l2(dev) => {
+                anyhow::ensure!(
+                    !dual,
+                    "V4L2 encoder does not support dual-stream 4:4:4 chroma"
+                );
+                Ok(Self::V4l2(Box::new(crate::v4l2::V4l2Encoder::new(
+                    dev,
+                    settings.width,
+                    settings.height,
+                    settings.bitrate,
+                    settings.framerate,
+                )?)))
+            }
             VideoTier::Cpu => Ok(Self::Cpu(Box::new(gliff_sw::Encoder::new(
                 gliff_sw::EncoderSettings {
                     width: settings.width,
@@ -1402,7 +1430,7 @@ impl VideoEncoder {
     fn set_rate(&mut self, bitrate: u32, framerate: u32, vbv_ms: u32) {
         match self {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
-            Self::V4l2(_) => {}
+            Self::V4l2(enc) => enc.set_rate(bitrate, framerate),
             Self::Cpu(enc) => {
                 let s = enc.settings();
                 if cpu_rebuild_due(
