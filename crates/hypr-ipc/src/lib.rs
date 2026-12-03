@@ -200,6 +200,13 @@ impl Instance {
         self.dispatch(&format!("output remove {name}"))
     }
 
+    /// Whether `keyword ...` was rejected because this is a Lua config. Both
+    /// wordings occur: hyprland's "non-legacy" message and the bare
+    /// "unknown request" seen with the Lua-based Omarchy config.
+    fn lua_keyword_rejection(response: &str) -> bool {
+        response.contains("non-legacy") || response.contains("unknown request")
+    }
+
     /// Apply a monitor rule for `name`. A legacy (hyprlang) config takes the
     /// `monitor` keyword; a Lua config rejects keywords and takes the same
     /// rule through `eval hl.monitor`.
@@ -212,11 +219,16 @@ impl Instance {
         scale: f32,
     ) -> Result<()> {
         let keyword = format!("keyword monitor {name},{width}x{height}@{hz},auto,{scale}");
+        let lua = format!(
+            "eval hl.monitor({{ output = \"{name}\", mode = \"{width}x{height}@{hz}\", position = \"auto\", scale = {scale} }})"
+        );
         match self.dispatch(&keyword) {
-            Err(Error::Command { response, .. }) if response.contains("non-legacy") => {
-                self.dispatch(&format!(
-                    "eval hl.monitor({{ output = \"{name}\", mode = \"{width}x{height}@{hz}\", position = \"auto\", scale = {scale} }})"
-                ))
+            // A Lua config rejects keywords either with the explicit
+            // "non-legacy" message or with a bare "unknown request" (seen on
+            // the Lua-based Omarchy config). In both cases the rule is still
+            // available through `hl.monitor` on the `eval` path.
+            Err(Error::Command { response, .. }) if Self::lua_keyword_rejection(&response) => {
+                self.dispatch(&lua)
             }
             other => other,
         }
@@ -419,6 +431,16 @@ mod tests {
         )
         .unwrap();
         assert!(!m.dpms_status);
+    }
+
+    #[test]
+    fn detects_lua_rejection_of_a_keyword() {
+        assert!(Instance::lua_keyword_rejection(
+            "keyword can't work with non-legacy parsers"
+        ));
+        assert!(Instance::lua_keyword_rejection("unknown request"));
+        assert!(!Instance::lua_keyword_rejection("ok"));
+        assert!(!Instance::lua_keyword_rejection("monitor not found"));
     }
 
     #[test]

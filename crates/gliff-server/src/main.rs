@@ -9,6 +9,7 @@ mod notify;
 mod rate;
 mod session;
 mod v4l2;
+mod v4l2_egl;
 mod writer;
 
 use std::path::PathBuf;

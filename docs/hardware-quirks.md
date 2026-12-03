@@ -176,6 +176,35 @@ Found on a GeForce RTX 5070 Ti, driver 610.57.04, Hyprland on DP-1 at
   objects, which the decoder import does not take (`gliff-probe roundtrip`
   stops at the first decode). Only the server side was tested here.
 
+## V4L2 M2M stateful H.264 encoders
+
+On Linux systems without VA-API or Vulkan Video H.264 encode (such as ARM
+boards and Apple Silicon under Linux), `--video gpu` probes `/dev/video0`..
+`/dev/video31` for a stateful V4L2 M2M H.264 encoder (both single-planar
+`V4L2_CAP_VIDEO_M2M` and multi-planar `V4L2_CAP_VIDEO_M2M_MPLANE`, accepting
+`NV12` or `NV12M` on OUTPUT and producing Annex-B `H264` on CAPTURE):
+
+- **Zero-copy EGL/GLES2 conversion (`v4l2_egl.rs`).** When a DRM render node
+  and `VIDIOC_EXPBUF` are available, `V4l2Encoder` exports its NV12 OUTPUT
+  buffers as dmabufs and converts/scales/orients captured Wayland dmabufs
+  directly on the GPU into the encoder's DMA memory. Capture stays on dmabuf
+  (preferring native tiled buffers), avoiding CPU readback in the compositor.
+  Set `GLIFF_V4L2_EGL=0` (or when EGL/EXPBUF is unavailable) to fall back to
+  `wl_shm` capture and CPU conversion.
+- **Dynamic limits and alignment.** Maximum resolution is queried via
+  `VIDIOC_ENUM_FRAMESIZES` (falling back to 1920x1080), and stream dimensions
+  are checked with `VIDIOC_TRY_FMT` so drivers that round coded sizes up to
+  macroblocks or require 64-byte linear dmabuf pitch alignment stay matched to
+  `StreamConfig`.
+- **Rate control and headers.** Bitrate (`V4L2_CID_MPEG_VIDEO_BITRATE`) and
+  framerate (`VIDIOC_S_PARM`) are programmed when supported; QP-only drivers
+  fall back to proportional H.264 I/P QP controls. Both
+  `V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR` (`0x00990b84`) and
+  `V4L2_CID_MPEG_VIDEO_HEADER_MODE` are set best-effort.
+- **Lua Hyprland configs.** `set_monitor_mode` falls back to `eval hl.monitor`
+  on both `"non-legacy"` and `"unknown request"` rejections from `keyword
+  monitor`.
+
 ## Not yet tested anywhere
 - Intel generations between Haswell and Panther Lake.
 - Baseline-profile streams (the CPU tier's output) through the VA-API High
