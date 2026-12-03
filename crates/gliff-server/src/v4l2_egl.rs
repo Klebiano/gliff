@@ -86,7 +86,11 @@ const GL_TRIANGLE_STRIP: GlEnum = 0x0005;
 const VERT_SRC: &CStr = c"
 attribute vec2 a_pos;
 attribute vec2 a_uv;
-varying vec2 v_uv;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+varying highp vec2 v_uv;
+#else
+varying mediump vec2 v_uv;
+#endif
 void main() {
     v_uv = a_uv;
     gl_Position = vec4(a_pos, 0.0, 1.0);
@@ -100,7 +104,11 @@ void main() {
 const FRAG_Y_SRC: &CStr = c"
 precision mediump float;
 uniform sampler2D u_tex;
-varying vec2 v_uv;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+varying highp vec2 v_uv;
+#else
+varying mediump vec2 v_uv;
+#endif
 void main() {
     vec3 rgb = texture2D(u_tex, v_uv).rgb;
     float y = 0.0627451 + dot(rgb, vec3(0.1825859, 0.6142306, 0.0620071));
@@ -111,7 +119,11 @@ void main() {
 const FRAG_UV_SRC: &CStr = c"
 precision mediump float;
 uniform sampler2D u_tex;
-varying vec2 v_uv;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+varying highp vec2 v_uv;
+#else
+varying mediump vec2 v_uv;
+#endif
 void main() {
     vec3 rgb = texture2D(u_tex, v_uv).rgb;
     float u = 0.5019608 + dot(rgb, vec3(-0.1006437, -0.3385720, 0.4392157));

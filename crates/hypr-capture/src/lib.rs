@@ -116,6 +116,10 @@ pub struct CaptureConfig {
     /// offers the linear modifier. NVIDIA offers only tiled modifiers, which
     /// GBM cannot map for the CPU.
     pub shm_fallback: bool,
+    /// Under `CaptureMode::Auto` (with `shm_fallback`), prefer a wl_shm ring
+    /// over dmabuf when the compositor offers a usable wl_shm format, while
+    /// keeping dmabuf available as a fallback when wl_shm is unavailable.
+    pub prefer_shm: bool,
     /// Also run a cursor session and report shape/position.
     pub cursor: bool,
     /// Refuse to allocate a ring for an output past this size; the capture
@@ -157,6 +161,7 @@ impl CaptureConfig {
             buffers: 3,
             prefer_linear: true,
             shm_fallback: true,
+            prefer_shm: false,
             cursor: true,
             max_size: None,
         }

@@ -179,21 +179,22 @@ where
     // converter is active, keep dmabuf capture so both Hyprland and
     // gliff-server stay zero-copy.
     let v4l2_egl = matches!(&encoder, VideoEncoder::V4l2(enc) if enc.supports_dmabuf());
-    let v4l2_needs_shm = matches!(&encoder, VideoEncoder::V4l2(enc) if !enc.supports_dmabuf());
-    let capture = if cfg.capture == CaptureMode::Auto && v4l2_needs_shm {
-        tracing::info!("V4L2 M2M tier (CPU conversion): using the wl_shm capture ring");
-        CaptureMode::Shm
-    } else {
-        cfg.capture
-    };
+    let prefer_shm = cfg.capture == CaptureMode::Auto
+        && matches!(&encoder, VideoEncoder::V4l2(enc) if !enc.supports_dmabuf());
+    if prefer_shm {
+        tracing::info!(
+            "V4L2 M2M tier (CPU conversion): preferring the wl_shm capture ring (falling back to dmabuf if unavailable)"
+        );
+    }
     let capturer = report_setup(
         &mut writer,
         start_capture(
             &cfg.target,
             &output.name,
             &cfg.render_node,
-            capture,
+            cfg.capture,
             allow_shm,
+            prefer_shm,
             !v4l2_egl,
             output.is_headless(),
             cap_tx,
@@ -1906,12 +1907,14 @@ fn main_monitor(mons: &[hypr_ipc::Monitor]) -> Option<&hypr_ipc::Monitor> {
         .or_else(|| enabled().min_by_key(|m| (m.x, m.y)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_config(
     target: &Target,
     output: &str,
     render_node: &std::path::Path,
     capture: CaptureMode,
     allow_shm: bool,
+    prefer_shm: bool,
     prefer_linear: bool,
     headless: bool,
 ) -> CaptureConfig {
@@ -1919,6 +1922,7 @@ fn capture_config(
     cc.target = target.clone();
     cc.render_node = render_node.to_path_buf();
     cc.shm_fallback = allow_shm;
+    cc.prefer_shm = prefer_shm;
     cc.prefer_linear = prefer_linear;
     cc.mode = capture;
     cc.cursor = true;
@@ -1941,6 +1945,7 @@ fn start_capture(
     render_node: &std::path::Path,
     capture: CaptureMode,
     allow_shm: bool,
+    prefer_shm: bool,
     prefer_linear: bool,
     headless: bool,
     tx: UnboundedSender<Incoming>,
@@ -1951,6 +1956,7 @@ fn start_capture(
         render_node,
         capture,
         allow_shm,
+        prefer_shm,
         prefer_linear,
         headless,
     );
@@ -2179,6 +2185,7 @@ mod tests {
                 std::path::Path::new("/dev/dri/renderD128"),
                 CaptureMode::Auto,
                 true,
+                false,
                 true,
                 headless,
             )

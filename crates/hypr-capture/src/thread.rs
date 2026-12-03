@@ -394,9 +394,10 @@ fn open_gbm(render_node: &std::path::Path) -> Result<Device<File>> {
 /// or `None` to capture into dmabufs. `dmabuf` is the dmabuf format choice
 /// (its modifiers) when a dmabuf ring is possible at all, `None` when the
 /// compositor offers no dmabuf, there is no render node, or `CaptureMode::Shm`
-/// asked for wl_shm. With dmabuf available, wl_shm is only used under
-/// `prefer_linear` + `shm_fallback` when no format offers the linear
-/// modifier (NVIDIA), and never under `CaptureMode::Dmabuf`.
+/// asked for wl_shm. With dmabuf available, wl_shm is used when `prefer_shm`
+/// and `shm_fallback` ask for it, or under `prefer_linear` and `shm_fallback`
+/// when no format offers the linear modifier (NVIDIA), and never under
+/// `CaptureMode::Dmabuf`.
 fn shm_ring_format(
     cfg: &CaptureConfig,
     dmabuf: Option<Option<(u32, Vec<u64>)>>,
@@ -406,11 +407,13 @@ fn shm_ring_format(
         return None;
     }
     if let Some(choice) = dmabuf {
-        if !cfg.prefer_linear || !cfg.shm_fallback {
-            return None;
-        }
-        if choice.is_some_and(|(_, mods)| mods == [u64::from(DrmModifier::Linear)]) {
-            return None;
+        if !(cfg.prefer_shm && cfg.shm_fallback) {
+            if !cfg.prefer_linear || !cfg.shm_fallback {
+                return None;
+            }
+            if choice.is_some_and(|(_, mods)| mods == [u64::from(DrmModifier::Linear)]) {
+                return None;
+            }
         }
     }
     [
@@ -1413,6 +1416,23 @@ mod tests {
         let rgb565 = wl_shm::Format::Rgb565 as u32;
         assert_eq!(shm_ring_format(&cfg(true, true), None, &[rgb565]), None);
         assert_eq!(shm_ring_format(&cfg(true, true), None, &[]), None);
+    }
+
+    #[test]
+    fn prefer_shm_uses_shm_when_offered_and_falls_back_to_dmabuf_otherwise() {
+        let linear = Some(Some((XRGB, vec![u64::from(DrmModifier::Linear)])));
+        let mut c = cfg(true, true);
+        c.prefer_shm = true;
+        // Usable wl_shm format offered: choose wl_shm even with linear dmabuf.
+        assert_eq!(
+            shm_ring_format(&c, linear.clone(), &[XRGB_SHM]),
+            Some((XRGB, wl_shm::Format::Xrgb8888))
+        );
+        // No usable wl_shm format offered: return None so dmabuf fallback runs.
+        assert_eq!(shm_ring_format(&c, linear.clone(), &[]), None);
+        // Explicit dmabuf mode still forbids wl_shm.
+        c.mode = CaptureMode::Dmabuf;
+        assert_eq!(shm_ring_format(&c, linear, &[XRGB_SHM]), None);
     }
 
     fn size(width: u32, height: u32) -> session_proto::Event {
