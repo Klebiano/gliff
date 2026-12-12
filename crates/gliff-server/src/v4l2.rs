@@ -445,58 +445,115 @@ pub fn probe_encoder() -> Option<V4l2DeviceInfo> {
 
 /// Ask the V4L2 driver via `VIDIOC_TRY_FMT` what size it accepts so the coded
 /// picture matches `StreamConfig` (e.g. drivers without H.264 SPS crop round
-/// height up to 16px macroblocks) and satisfies 64-byte pitch alignment when
-/// EGL zero-copy is expected.
-pub fn align_size(info: &V4l2DeviceInfo, size: (u32, u32), need_64_pitch: bool) -> (u32, u32) {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&info.path) else {
-        return fallback_align(size, need_64_pitch);
-    };
-    let fd = file.as_raw_fd();
-    let (w, h) = (size.0.max(16) & !1, size.1.max(16) & !1);
-    let want_pitch = if need_64_pitch { (w + 63) & !63 } else { w };
-    let Ok((got_w, got_h, got_pitch)) = try_output_fmt(fd, info, w, h, want_pitch) else {
-        return fallback_align(size, need_64_pitch);
-    };
-    align_from_try_fmt((w, h), (got_w, got_h, got_pitch), need_64_pitch)
-}
-
-fn fallback_align(size: (u32, u32), need_64_pitch: bool) -> (u32, u32) {
-    let w = if need_64_pitch {
-        (size.0 & !63).max(64)
-    } else {
-        (size.0 & !15).max(16)
-    };
-    let h = (size.1 & !15).max(16);
-    (w, h)
-}
-
-/// Pure alignment policy derived from a `VIDIOC_TRY_FMT` response:
-/// - If the driver accepted `w` / `h` as-is (e.g. Apple AVE, RPi `bcm2835-codec`,
-///   Qualcomm Venus), keep them untouched unless `need_64_pitch` is set and the
-///   driver ignored our 64-byte aligned `bytesperline`.
-/// - If the driver rounded `w` or `h` up (e.g. Cedrus 1080 -> 1088), round down
-///   to 16px macroblocks so the coded picture equals the announced stream size.
-fn align_from_try_fmt(
-    requested: (u32, u32),
-    got: (u32, u32, u32),
+/// height up to 16px or 32px macroblocks, or enforce minimum dimensions) and
+/// satisfies 64-byte pitch alignment when EGL zero-copy is expected.
+///
+/// Retries `VIDIOC_TRY_FMT` with adjusted dimensions until the driver confirms
+/// an exact match within `max_size`.
+pub fn align_size(
+    info: &V4l2DeviceInfo,
+    size: (u32, u32),
+    max_size: (u32, u32),
     need_64_pitch: bool,
 ) -> (u32, u32) {
-    let (req_w, req_h) = requested;
-    let (got_w, got_h, got_pitch) = got;
-    let mut w = if got_w != req_w {
-        (req_w & !15).max(16)
-    } else {
-        req_w
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&info.path) else {
+        return fallback_align(size, max_size, need_64_pitch);
     };
-    let h = if got_h != req_h {
-        (req_h & !15).max(16)
+    let fd = file.as_raw_fd();
+    align_with_try_fmt(size, max_size, need_64_pitch, |w, h, pitch| {
+        try_output_fmt(fd, info, w, h, pitch)
+    })
+}
+
+fn fallback_align(size: (u32, u32), max_size: (u32, u32), need_64_pitch: bool) -> (u32, u32) {
+    let (cw, ch) = (size.0.min(max_size.0), size.1.min(max_size.1));
+    let w = if need_64_pitch && max_size.0 >= 64 {
+        (cw & !63).max(64)
     } else {
-        req_h
+        (cw & !15).max(16).min(max_size.0)
     };
-    if need_64_pitch && !got_pitch.is_multiple_of(64) {
-        w = (w & !63).max(64);
-    }
+    let h = (ch & !15).max(16).min(max_size.1);
     (w, h)
+}
+
+/// Adjust one dimension downward when `VIDIOC_TRY_FMT` rounded `req` up to
+/// `got`. Returns `(next, hit_min)`:
+/// - If `got == req`: keep `req`.
+/// - If `got < req`: driver clamped down; accept `got`.
+/// - If `got > req`: step down past `got - req` using the smallest power-of-two
+///   alignment (>= 16) that strictly decreases `req`. If that reaches 0, `req`
+///   is below the driver's minimum size, so adopt `got` (if within `max_limit`)
+///   and flag `hit_min`.
+fn step_axis_down(req: u32, got: u32, max_limit: u32) -> (u32, bool) {
+    if got <= req {
+        return (got.min(max_limit), false);
+    }
+    let step = (got - req + 1).next_power_of_two().max(16);
+    let down = req.saturating_sub(1) & !(step - 1);
+    if down >= 16 {
+        (down, false)
+    } else if got <= max_limit {
+        (got, true)
+    } else {
+        (req, true)
+    }
+}
+
+/// Iteratively probe `try_fmt` until the driver confirms an accepted size
+/// within `max_size` (and 64-byte pitch when `need_64_pitch` is set and the
+/// driver allows shrinking width without hitting its minimum).
+fn align_with_try_fmt<F>(
+    size: (u32, u32),
+    max_size: (u32, u32),
+    need_64_pitch: bool,
+    mut try_fmt: F,
+) -> (u32, u32)
+where
+    F: FnMut(u32, u32, u32) -> std::io::Result<(u32, u32, u32)>,
+{
+    let (max_w, max_h) = (max_size.0.max(16), max_size.1.max(16));
+    let mut w = (size.0.min(max_w).max(16)) & !1;
+    let mut h = (size.1.min(max_h).max(16)) & !1;
+    let mut w_hit_min = false;
+    let mut last_confirmed: Option<(u32, u32)> = None;
+
+    for _ in 0..8 {
+        let want_pitch = if need_64_pitch { (w + 63) & !63 } else { w };
+        let Ok((got_w, got_h, got_pitch)) = try_fmt(w, h, want_pitch) else {
+            return last_confirmed.unwrap_or_else(|| fallback_align(size, max_size, need_64_pitch));
+        };
+        if got_w <= max_w && got_h <= max_h {
+            last_confirmed = Some((got_w, got_h));
+        }
+
+        let pitch_ok = !need_64_pitch || got_pitch.is_multiple_of(64) || w_hit_min;
+        if got_w == w && got_h == h && pitch_ok {
+            return (w, h);
+        }
+
+        let (mut next_w, hit_min_w) = step_axis_down(w, got_w, max_w);
+        if hit_min_w {
+            w_hit_min = true;
+        }
+        let (next_h, _) = step_axis_down(h, got_h, max_h);
+
+        if need_64_pitch && !got_pitch.is_multiple_of(64) && got_w == w && !w_hit_min {
+            let aligned_w = next_w.saturating_sub(1) & !63;
+            if aligned_w >= 64 {
+                next_w = aligned_w;
+            } else {
+                w_hit_min = true;
+            }
+        }
+
+        if next_w == w && next_h == h {
+            return last_confirmed.unwrap_or((w, h));
+        }
+        w = next_w;
+        h = next_h;
+    }
+
+    last_confirmed.unwrap_or_else(|| fallback_align(size, max_size, need_64_pitch))
 }
 
 fn try_output_fmt(
@@ -1342,33 +1399,77 @@ mod tests {
     }
 
     #[test]
-    fn align_policy_preserves_flexible_drivers_and_clamps_strict_ones() {
-        // Apple AVE / RPi / Venus: accepts 1920x1080 and honours 64-byte stride.
+    fn align_policy_confirms_driver_accepted_sizes() {
+        let max = (1920, 1080);
+
+        // Flexible driver (Apple AVE / RPi / Venus): accepts even dimensions
+        // and honours requested 64-byte stride.
+        let flexible = |w: u32, h: u32, pitch: u32| Ok((w, h, pitch.max(w)));
         assert_eq!(
-            align_from_try_fmt((1920, 1080), (1920, 1080, 1920), true),
+            align_with_try_fmt((1920, 1080), max, true, flexible),
             (1920, 1080)
         );
         assert_eq!(
-            align_from_try_fmt((1904, 1080), (1904, 1080, 1920), true),
+            align_with_try_fmt((1904, 1080), max, true, flexible),
             (1904, 1080)
         );
-        // Cedrus: rounds 1080 -> 1088 and locks bytesperline == width.
+
+        // Cedrus-like driver: rounds up to 16px macroblocks and locks
+        // bytesperline == width.
+        let cedrus = |w: u32, h: u32, _pitch: u32| {
+            let gw = (w + 15) & !15;
+            let gh = (h + 15) & !15;
+            Ok((gw, gh, gw))
+        };
         assert_eq!(
-            align_from_try_fmt((1920, 1080), (1920, 1088, 1920), true),
+            align_with_try_fmt((1920, 1080), max, true, cedrus),
             (1920, 1072)
         );
         assert_eq!(
-            align_from_try_fmt((1904, 1072), (1904, 1072, 1904), true),
+            align_with_try_fmt((1904, 1072), max, true, cedrus),
             (1856, 1072)
         );
         assert_eq!(
-            align_from_try_fmt((960, 1010), (960, 1024, 960), true),
-            (960, 1008)
-        );
-        // Without EGL (CPU path): 1904 does not need 64-byte pitch alignment.
-        assert_eq!(
-            align_from_try_fmt((1904, 1072), (1904, 1072, 1904), false),
+            align_with_try_fmt((1904, 1072), max, false, cedrus),
             (1904, 1072)
         );
+
+        // 32-row step driver: 1010 -> 1024 on first try; 1008 still raises to
+        // 1024, so retrying must settle on 992 (confirmed by the driver).
+        let step32 = |w: u32, h: u32, pitch: u32| {
+            let gw = (w + 31) & !31;
+            let gh = (h + 31) & !31;
+            Ok((gw, gh, pitch.max(gw)))
+        };
+        assert_eq!(
+            align_with_try_fmt((960, 1010), max, true, step32),
+            (960, 992)
+        );
+        // Negotiated limit 1280x720: 720 rounds up to 736 (> 720), so it must
+        // step down to 704 within the negotiated limit.
+        assert_eq!(
+            align_with_try_fmt((1280, 720), (1280, 720), true, step32),
+            (1280, 704)
+        );
+
+        // Driver with minimum dimensions larger than requested size.
+        let min_128x96 = |w: u32, h: u32, _pitch: u32| {
+            let gw = ((w + 15) & !15).max(128);
+            let gh = ((h + 15) & !15).max(96);
+            Ok((gw, gh, gw))
+        };
+        assert_eq!(
+            align_with_try_fmt((64, 64), max, true, min_128x96),
+            (128, 96)
+        );
+
+        // Minimum width not a multiple of 64 with locked pitch: must converge
+        // to the driver minimum without oscillating.
+        let min_80x96 = |w: u32, h: u32, _pitch: u32| {
+            let gw = ((w + 15) & !15).max(80);
+            let gh = ((h + 15) & !15).max(96);
+            Ok((gw, gh, gw))
+        };
+        assert_eq!(align_with_try_fmt((64, 64), max, true, min_80x96), (80, 96));
     }
 }

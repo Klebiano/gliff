@@ -1101,7 +1101,7 @@ impl Session {
         if let VideoTier::V4l2 { info, render_node } = &self.video {
             let need_64_pitch = render_node.exists()
                 && std::env::var("GLIFF_V4L2_EGL").ok().as_deref() != Some("0");
-            want = crate::v4l2::align_size(info, want, need_64_pitch);
+            want = crate::v4l2::align_size(info, want, self.encoder_max, need_64_pitch);
         }
         if want == self.stream && chroma == self.chroma {
             self.apply_rate();
@@ -1458,7 +1458,7 @@ impl VideoStart {
         if let VideoTier::V4l2 { info, render_node } = &video {
             let need_64_pitch = render_node.exists()
                 && std::env::var("GLIFF_V4L2_EGL").ok().as_deref() != Some("0");
-            stream = crate::v4l2::align_size(info, stream, need_64_pitch);
+            stream = crate::v4l2::align_size(info, stream, encoder_max, need_64_pitch);
         }
         if stream != (output.width, output.height) {
             tracing::info!(
