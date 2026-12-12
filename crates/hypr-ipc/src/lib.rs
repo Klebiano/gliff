@@ -200,16 +200,10 @@ impl Instance {
         self.dispatch(&format!("output remove {name}"))
     }
 
-    /// Whether `keyword ...` was rejected because this is a Lua config. Both
-    /// wordings occur: hyprland's "non-legacy" message and the bare
-    /// "unknown request" seen with the Lua-based Omarchy config.
-    fn lua_keyword_rejection(response: &str) -> bool {
-        response.contains("non-legacy") || response.contains("unknown request")
-    }
-
     /// Apply a monitor rule for `name`. A legacy (hyprlang) config takes the
     /// `monitor` keyword; a Lua config rejects keywords and takes the same
-    /// rule through `eval hl.monitor`.
+    /// rule through `eval hl.monitor`. Hyprland 0.57 removed the `keyword`
+    /// request entirely, answering it with "unknown request".
     pub fn set_monitor_mode(
         &self,
         name: &str,
@@ -219,16 +213,13 @@ impl Instance {
         scale: f32,
     ) -> Result<()> {
         let keyword = format!("keyword monitor {name},{width}x{height}@{hz},auto,{scale}");
-        let lua = format!(
-            "eval hl.monitor({{ output = \"{name}\", mode = \"{width}x{height}@{hz}\", position = \"auto\", scale = {scale} }})"
-        );
         match self.dispatch(&keyword) {
-            // A Lua config rejects keywords either with the explicit
-            // "non-legacy" message or with a bare "unknown request" (seen on
-            // the Lua-based Omarchy config). In both cases the rule is still
-            // available through `hl.monitor` on the `eval` path.
-            Err(Error::Command { response, .. }) if Self::lua_keyword_rejection(&response) => {
-                self.dispatch(&lua)
+            Err(Error::Command { response, .. })
+                if response.contains("non-legacy") || response == "unknown request" =>
+            {
+                self.dispatch(&format!(
+                    "eval hl.monitor({{ output = \"{name}\", mode = \"{width}x{height}@{hz}\", position = \"auto\", scale = {scale} }})"
+                ))
             }
             other => other,
         }
@@ -404,6 +395,52 @@ mod tests {
     }
 
     #[test]
+    fn set_monitor_mode_falls_back_to_lua_when_keywords_are_rejected() {
+        // A legacy (hyprlang) config takes the keyword as is.
+        let (result, commands) = against_socket(&["ok"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(result.is_ok());
+        assert_eq!(commands, ["keyword monitor gliff-7,1600x900@60,auto,1"]);
+
+        // Hyprland 0.56 with a Lua config rejects keywords.
+        let (result, commands) =
+            against_socket(&["keyword can't work with non-legacy parsers", "ok"], |i| {
+                i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+            });
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword monitor gliff-7,1600x900@60,auto,1",
+                r#"eval hl.monitor({ output = "gliff-7", mode = "1600x900@60", position = "auto", scale = 1 })"#,
+            ]
+        );
+
+        // Hyprland 0.57 removed the keyword request entirely.
+        let (result, commands) = against_socket(&["unknown request", "ok"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword monitor gliff-7,1600x900@60,auto,1",
+                r#"eval hl.monitor({ output = "gliff-7", mode = "1600x900@60", position = "auto", scale = 1 })"#,
+            ]
+        );
+
+        // Any other error does not fall back.
+        let (result, commands) = against_socket(&["monitor not found"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(
+            matches!(result, Err(Error::Command { response, .. }) if response == "monitor not found")
+        );
+        assert_eq!(commands, ["keyword monitor gliff-7,1600x900@60,auto,1"]);
+    }
+
+    #[test]
     fn cancelled_keep_awake_does_not_start_or_retry_ipc() {
         let (result, commands) = against_socket(&[], |i| i.set_dpms_if("gliff-7", true, || false));
         assert!(result.is_ok());
@@ -431,16 +468,6 @@ mod tests {
         )
         .unwrap();
         assert!(!m.dpms_status);
-    }
-
-    #[test]
-    fn detects_lua_rejection_of_a_keyword() {
-        assert!(Instance::lua_keyword_rejection(
-            "keyword can't work with non-legacy parsers"
-        ));
-        assert!(Instance::lua_keyword_rejection("unknown request"));
-        assert!(!Instance::lua_keyword_rejection("ok"));
-        assert!(!Instance::lua_keyword_rejection("monitor not found"));
     }
 
     #[test]

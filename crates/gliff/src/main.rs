@@ -65,7 +65,12 @@ struct Cli {
     /// this window, instead of mirroring the remote's focused screen.
     #[arg(long, conflicts_with = "output")]
     headless: bool,
-    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
+    /// Keep the local pointer visible on a headless screen. It moves with no
+    /// delay, and the remote pointer drawn into the picture trails it.
+    #[arg(long)]
+    show_local_pointer: bool,
+    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused
+    /// one (which falls back to a headless output when no monitor is active).
     #[arg(long)]
     output: Option<String>,
     /// Hotkey that releases captured shortcuts and hands the keyboard back to
@@ -98,8 +103,16 @@ struct App {
     hint: gtk::Label,
     /// Bumped by every hint, so a newer one is not hidden by an older timer.
     hint_generation: Cell<u64>,
+    /// How to release captured shortcuts, or none without a release hotkey.
+    capture_hint: Option<String>,
     /// The capture hint shows once per window, not on every pointer entry.
     capture_hinted: Cell<bool>,
+    /// The picture has the keyboard. Kept by its focus controller, since the
+    /// window reports the new focus only after the enter handlers ran.
+    video_focused: Cell<bool>,
+    /// System shortcuts are inhibited, or asked to be. GTK notifies
+    /// shortcuts-inhibited on every restore, so only a capture is restored.
+    capturing: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
     tabs: gtk::Box,
     /// Expands into the address bar; hidden while the address bar shows.
@@ -397,6 +410,10 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         &entry,
     );
 
+    let hotkey = ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
+        ReleaseHotkey::None
+    });
     let ui = Rc::new(App {
         window: window.clone(),
         video: video.clone(),
@@ -405,7 +422,13 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         status: status.clone(),
         hint,
         hint_generation: Cell::new(0),
+        capture_hint: match &hotkey {
+            ReleaseHotkey::None => None,
+            hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
+        },
         capture_hinted: Cell::new(false),
+        video_focused: Cell::new(false),
+        capturing: Cell::new(false),
         tabs,
         add_btn,
         add_revealer,
@@ -424,10 +447,6 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         keymap: keymap::watch(),
     });
 
-    let hotkey = ReleaseHotkey::parse(&cli.release_hotkey).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
-        ReleaseHotkey::None
-    });
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
@@ -964,6 +983,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
         let previous = ui.active.replace(Some(s.clone()));
+        send_locks(ui, s);
         move_local_offer(
             previous.as_ref(),
             ui.cli.no_clipboard,
@@ -988,6 +1008,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     request_resize(ui);
     request_zoom(ui);
     refresh_tabs(ui);
+    sync_capture(ui);
 }
 
 /// Show no session: a black screen, as on a fresh window.
@@ -1001,6 +1022,7 @@ fn show_nothing(ui: &Rc<App>) {
     ui.frame.clear();
     ui.video.set_cursor(None);
     refresh_tabs(ui);
+    sync_capture(ui);
 }
 
 /// End a machine's session. When it was the one shown, the window moves to
@@ -1105,6 +1127,7 @@ fn set_stats(ui: &App, s: &Rc<Session>, text: &str) {
 fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     if s.connected.replace(false) {
         refresh_tabs(ui);
+        sync_capture(ui);
     }
     s.last_frame.borrow_mut().take();
     s.stream_size.set((0, 0));
@@ -1194,7 +1217,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
         &reconnect_status(s.last_error.borrow().as_deref(), n),
     );
     if n > MAX_RETRIES {
-        s.gave_up.set(true);
+        give_up(&ui, &s);
         return;
     }
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
@@ -1202,6 +1225,15 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
             start_session(ui, s);
         }
     });
+}
+
+/// Stop reconnecting on our own. A fullscreen window would otherwise keep the
+/// whole screen on a dead stream; a short drop that reconnects leaves it be.
+fn give_up(ui: &App, s: &Rc<Session>) {
+    s.gave_up.set(true);
+    if is_active(ui, s) {
+        ui.window.unfullscreen();
+    }
 }
 
 /// Keep the latest failure visible while a new connection attempt runs.
@@ -1338,6 +1370,8 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.gave_up.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
+                        send_locks(&ui, &s);
+                        sync_capture(&ui);
                     }
                     set_status(&ui, &s, "");
                     // Visible before the first per-second stats arrive.
@@ -1350,7 +1384,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     // background session is resized when it is shown.
                     if is_active(&ui, &s) {
                         request_resize(&ui);
-                        if headless && s.cursor.borrow().is_none() {
+                        if headless && !ui.cli.show_local_pointer && s.cursor.borrow().is_none() {
                             let cursor = hidden_cursor();
                             ui.video.set_cursor(Some(&cursor));
                             *s.cursor.borrow_mut() = Some(cursor);
@@ -1400,8 +1434,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     mime_types,
                     files,
                 } => {
-                    if !ui.cli.no_clipboard && is_active(&ui, &s) {
-                        if let Some(tx) = s.input_tx.borrow().as_ref() {
+                    if let Some(tx) = s.input_tx.borrow().as_ref() {
+                        let _ = tx.send(clipboard::ToWorker::SawServerOffer(serial));
+                        if !ui.cli.no_clipboard && is_active(&ui, &s) {
                             clipboard_ui::set_remote_offer(tx, serial, mime_types, files);
                         }
                     }
@@ -1445,7 +1480,19 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, error = %message, "incompatible server");
                     set_status(&ui, &s, &message);
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
+                    return glib::ControlFlow::Break;
+                }
+                Status::EndedByHost(message) => {
+                    s.last_error.borrow_mut().take();
+                    tracing::info!(machine = %s.name, %message, "session ended by the host");
+                    set_status(
+                        &ui,
+                        &s,
+                        "Disconnected by the host. Click the tab to reconnect.",
+                    );
+                    show_disconnected(&ui, &s);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::Closed => {
@@ -1464,9 +1511,11 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
 /// An image with no visible shape (fully transparent, or one flat colour as
 /// Hyprland sends when it has no cursor image to share) falls back to the
 /// default pointer — except on a headless session, whose frames already
-/// carry the compositor-drawn cursor and would show two pointers.
+/// carry the compositor-drawn cursor and would show two pointers, unless
+/// `--show-local-pointer` asks for both.
 fn set_remote_cursor(ui: &App, s: &Rc<Session>, image: CursorImage) {
-    let cursor = remote_cursor(image).or_else(|| s.headless.get().then(hidden_cursor));
+    let hide = s.headless.get() && !ui.cli.show_local_pointer;
+    let cursor = remote_cursor(image).or_else(|| hide.then(hidden_cursor));
     if is_active(ui, s) {
         ui.video.set_cursor(cursor.as_ref());
     }
@@ -1565,6 +1614,23 @@ fn send(ui: &App, msg: ClientMsg) {
     if let Some(s) = active(ui) {
         send_to(&s, msg);
     }
+}
+
+/// Hand the session the local Caps Lock and Num Lock, as the keyboard starts
+/// going to it. Not on every lock change: the lock key itself is forwarded
+/// and toggles both ends.
+fn send_locks(ui: &App, s: &Session) {
+    let display = gtk::prelude::WidgetExt::display(&ui.window);
+    let Some(kb) = display.default_seat().and_then(|seat| seat.keyboard()) else {
+        return;
+    };
+    send_to(
+        s,
+        ClientMsg::Locks {
+            caps: kb.is_caps_locked(),
+            num: kb.is_num_locked(),
+        },
+    );
 }
 
 fn send_to(s: &Session, msg: ClientMsg) {
@@ -1747,6 +1813,31 @@ fn address_bar_in_use(window: &adw::ApplicationWindow, entry: &gtk::Entry) -> bo
     entry.is_mapped()
         && gtk::prelude::GtkWindowExt::focus(window)
             .is_some_and(|f| f == *entry || f.is_ancestor(entry))
+}
+
+/// Route system shortcuts to the remote while the picture has the keyboard
+/// and the shown session is connected. With nothing connected there is
+/// nowhere to send them, and capturing only makes the window look hung.
+fn sync_capture(ui: &Rc<App>) {
+    let Some(toplevel) = ui.window.surface().and_downcast::<gdk::Toplevel>() else {
+        return;
+    };
+    let capture = ui.video_focused.get() && active(ui).is_some_and(|s| s.connected.get());
+    if ui.capturing.replace(capture) == capture {
+        return;
+    }
+    if !capture {
+        tracing::debug!("restoring system shortcuts");
+        toplevel.restore_system_shortcuts();
+        return;
+    }
+    tracing::debug!("inhibiting system shortcuts");
+    toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
+    if let Some(hint) = &ui.capture_hint {
+        if !ui.capture_hinted.replace(true) {
+            show_hint(ui, hint);
+        }
+    }
 }
 
 fn release_capture(ui: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -1990,8 +2081,9 @@ fn install_input_handlers(
     }
     video.add_controller(scroll);
 
-    // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
-    // to the remote session instead of the local compositor.
+    // While the video has focus and the shown session is connected, route
+    // system shortcuts (Super, Alt-Tab, ...) to it instead of the local
+    // compositor; see sync_capture.
     // The compositor answers asynchronously, and may refuse.
     window.connect_realize(|window| {
         if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
@@ -2005,33 +2097,23 @@ fn install_input_handlers(
     });
     let focus = gtk::EventControllerFocus::new();
     {
-        let window = window.clone();
         let ui = ui.clone();
-        let hint = match &hotkey {
-            ReleaseHotkey::None => None,
-            hk => Some(format!("Shortcuts captured — {} to release", hk.describe())),
-        };
         focus.connect_enter(move |_| {
-            tracing::debug!("video focused; inhibiting system shortcuts");
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
-            }
-            if let Some(hint) = &hint {
-                if !ui.capture_hinted.replace(true) {
-                    show_hint(&ui, hint);
-                }
+            tracing::debug!("video focused");
+            ui.video_focused.set(true);
+            sync_capture(&ui);
+            if let Some(s) = active(&ui) {
+                send_locks(&ui, &s);
             }
         });
     }
     {
-        let window = window.clone();
         let ui = ui.clone();
         focus.connect_leave(move |_| {
-            tracing::debug!("video unfocused; restoring system shortcuts");
+            tracing::debug!("video unfocused");
+            ui.video_focused.set(false);
             release_pressed_keys(&ui);
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.restore_system_shortcuts();
-            }
+            sync_capture(&ui);
         });
     }
     video.add_controller(focus);

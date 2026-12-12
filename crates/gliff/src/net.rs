@@ -14,7 +14,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
+    PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -45,6 +46,9 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
+/// How long a failed write waits for a notice the server sent before it
+/// closed; by then the notice has already arrived, so this is generous.
+const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -108,12 +112,38 @@ pub enum Status {
     /// The two ends speak different protocol versions, so retrying cannot
     /// help.
     Incompatible(String),
+    /// The host ended the session on purpose, so it is not reconnected.
+    EndedByHost(String),
     Closed,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Incompatible(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct EndedByHost(String);
+
+fn server_error(code: u16, message: String) -> anyhow::Error {
+    if is_incompatible(code) {
+        Incompatible(message).into()
+    } else if code == ERROR_ENDED_BY_HOST {
+        EndedByHost(message).into()
+    } else {
+        anyhow::anyhow!("server error {code}: {message}")
+    }
+}
+
+fn error_status(e: anyhow::Error) -> Status {
+    e.downcast::<Incompatible>()
+        .map(|Incompatible(message)| Status::Incompatible(message))
+        .or_else(|e| {
+            e.downcast::<EndedByHost>()
+                .map(|EndedByHost(message)| Status::EndedByHost(message))
+        })
+        .unwrap_or_else(|e| Status::Error(e.to_string()))
+}
 
 /// A remote cursor image: `argb` holds `width` x `height` BGRA pixels.
 pub struct CursorShape {
@@ -359,10 +389,7 @@ impl Worker {
             }
         });
         if let Err(e) = result {
-            let _ = status.send(match e.downcast::<Incompatible>() {
-                Ok(Incompatible(message)) => Status::Incompatible(message),
-                Err(e) => Status::Error(e.to_string()),
-            });
+            let _ = status.send(error_status(e));
         } else {
             let _ = status.send(Status::Closed);
         }
@@ -377,15 +404,21 @@ enum VideoDecoder {
 }
 
 /// Open the GPU for decoding, or `None` for the CPU tier. In `Gpu` mode a
-/// machine without Vulkan compute or a VA-API H.264 decoder falls back to
-/// the CPU.
+/// machine without Vulkan compute or a VA-API H.264 decoder, or whose
+/// decoded pictures Vulkan cannot import, falls back to the CPU.
 fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
     if mode == VideoMode::Cpu {
         tracing::info!("using the CPU video pipeline as requested");
         return None;
     }
     match Gpu::open(Some(&hypr_capture::render_node(None))) {
-        Ok(gpu) if gpu.can_decode() => Some(gpu),
+        Ok(gpu) if gpu.can_decode() => match gliff_vk::decode_import_supported(&gpu) {
+            Ok(_) => Some(gpu),
+            Err(e) => {
+                tracing::warn!(gpu = %gpu.name, error = %e, "Vulkan cannot import the decoder's pictures; falling back to the CPU pipeline");
+                None
+            }
+        },
         Ok(gpu) => {
             tracing::warn!(gpu = %gpu.name, "no VA-API H.264 decoder; falling back to the CPU pipeline");
             None
@@ -486,6 +519,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut server_locks = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -500,6 +534,7 @@ where
                     );
                 }
                 tracing::debug!(?features, "server features");
+                server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -524,12 +559,7 @@ where
                 )?;
                 break (cfg, pipeline);
             }
-            ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                return Err(Incompatible(message).into())
-            }
-            ServerMsg::Error { code, message, .. } => {
-                anyhow::bail!("server error {code}: {message}")
-            }
+            ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
@@ -606,6 +636,7 @@ where
                         ClientMsg::Keymap { keymap: text }
                     }
                     cmd = input.recv() => match cmd {
+                        Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);
@@ -654,7 +685,9 @@ where
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
-            _ = &mut ui_gone => return Ok(()),
+            // Only the UI closing ends it here: the input task also drops its
+            // sender when a write fails, which the writes arm reports.
+            Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
             Some(z) = zoom_rx.recv() => {
                 if !zoom.want(z) {
                     continue;
@@ -702,8 +735,22 @@ where
                 continue;
             }
             written = &mut writes => {
-                written.context("writer task")?.context("write to server")?;
-                return Ok(());
+                let Err(e) = written.context("writer task")?.context("write to server") else {
+                    return Ok(());
+                };
+                // A server that ended the session may close before its notice
+                // is read here, so read what it left before calling it a drop.
+                let notice = async {
+                    loop {
+                        if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
+                            return Ok::<_, gliff_transport::Error>(server_error(code, message));
+                        }
+                    }
+                };
+                return Err(match tokio::time::timeout(LAST_NOTICE_WAIT, notice).await {
+                    Ok(Ok(notice)) => notice,
+                    _ => e,
+                });
             }
             _ = tokio::time::sleep_until(drain_at),
                 if undelivered.is_some()
@@ -893,12 +940,7 @@ where
                 let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
             }
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
-            ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                return Err(Incompatible(message).into())
-            }
-            ServerMsg::Error { code, message, .. } => {
-                anyhow::bail!("server error {code}: {message}")
-            }
+            ServerMsg::Error { code, message, .. } => return Err(server_error(code, message)),
             ServerMsg::HelloAck { .. } => {}
             other => {
                 if let Ok(clip) = other.into_clipboard() {
@@ -1235,7 +1277,7 @@ mod stream_tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use gliff_proto::SessionInfo;
+    use gliff_proto::{SessionInfo, ERROR_SETUP, ERROR_VERSION};
     use std::future::Future;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
@@ -1567,5 +1609,13 @@ mod session_tests {
             assert_eq!((latest.width, latest.argb.len()), (24, 24 * 8 * 4));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn server_error_codes_map_to_statuses() {
+        let status = |code| error_status(server_error(code, "m".into()));
+        assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
+        assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
+        assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
     }
 }

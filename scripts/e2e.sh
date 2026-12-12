@@ -101,11 +101,12 @@ run_pipeline() {
     sleep 1
     local HN
     HN=$(hyprctl monitors -j | python3 -c "import sys,json;print(next((m['name'] for m in json.load(sys.stdin) if 'e2ecap' in m['name'] or m['name']=='e2ecap'),''))")
-    local pipe
-    pipe=$($PROBE --instance "$NEST_SIG" --video "$video" pipeline --output "${HN:-e2ecap}" 2>/dev/null)
+    local pipe status
+    pipe=$($PROBE --instance "$NEST_SIG" --video "$video" pipeline --output "${HN:-e2ecap}" 2>&1)
+    status=$?
     hyprctl output remove "${HN:-e2ecap}" >/dev/null 2>&1
-    echo "$pipe" | grep -q "^PASS" || fail "4:4:4 pipeline ($video)"
-    echo "$pipe" | grep -q "^FAIL" && fail "4:4:4 pipeline ($video) ($(echo "$pipe" | grep '^FAIL' | head -1))"
+    # The probe fails on a FAIL; its output carries the score and the error.
+    [ "$status" = 0 ] || { echo "$pipe" >&2; fail "4:4:4 pipeline ($video)"; }
 }
 [ "$HAS_GPU" = 1 ] && run_pipeline gpu
 run_pipeline cpu
@@ -293,12 +294,13 @@ spooled_uris() { local u; u=$(wl-paste --type text/uri-list 2>/dev/null); [ -n "
 wait_for spooled_uris || fail "server never offered the client's files"
 wait_recv "CLIP-RECV-FILES:" "$clipf" || fail "client never received the compositor's files"
 pasted_uris=$(wl-paste --type text/uri-list 2>/dev/null | tr -d '\r')
-kill "$fclipc" "$fdp" "$fsp" 2>/dev/null
-grep -q "CLIP-RECV-FILES: 5 entries" "$clipf" || fail "compositor->client files (probe said: $(grep -iE 'clip|offer|serv|error|panick' "$clipf" | tail -8 | tr '\n' ' '); server said: $(grep -iE 'clip|warn' /tmp/gliff-e2e-server.log | tail -5 | tr '\n' ' '))"
-cmp -s "$srcd/photos/a.bin" "$recvd/photos/a.bin" && cmp -s "$srcd/photos/sub/b.txt" "$recvd/photos/sub/b.txt" && cmp -s "$srcd/solo.txt" "$recvd/solo.txt" || fail "compositor->client files differ"
+# The server removes its spool when it ends, so compare before stopping it.
 spool=$(echo "$pasted_uris" | head -1 | sed 's|^file://||; s|/photos$||')
 [ -n "$spool" ] && [ -d "$spool/photos" ] || fail "client->compositor files: no spool in URI list (got: $pasted_uris)"
 cmp -s "$srcd/photos/a.bin" "$spool/photos/a.bin" && cmp -s "$srcd/photos/sub/b.txt" "$spool/photos/sub/b.txt" && cmp -s "$srcd/solo.txt" "$spool/solo.txt" || fail "client->compositor files differ"
+kill "$fclipc" "$fdp" "$fsp" 2>/dev/null
+grep -q "CLIP-RECV-FILES: 5 entries" "$clipf" || fail "compositor->client files (probe said: $(grep -iE 'clip|offer|serv|error|panick' "$clipf" | tail -8 | tr '\n' ' '); server said: $(grep -iE 'clip|warn' /tmp/gliff-e2e-server.log | tail -5 | tr '\n' ' '))"
+cmp -s "$srcd/photos/a.bin" "$recvd/photos/a.bin" && cmp -s "$srcd/photos/sub/b.txt" "$recvd/photos/sub/b.txt" && cmp -s "$srcd/solo.txt" "$recvd/solo.txt" || fail "compositor->client files differ"
 rm -rf "$spool"
 rm -rf "$clipf" "$srcd" "$recvd"
 echo "   copied files both directions PASS"

@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "gliff"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-probe"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-proto"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "minicbor",
  "proptest",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-server"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -764,6 +764,7 @@ dependencies = [
  "hypr-wl",
  "libc",
  "rayon",
+ "rustix 1.1.4",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -771,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-sw"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "gliff-proto",
  "openh264",
@@ -783,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-transport"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "gliff-proto",
@@ -796,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-va"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "pkg-config",
  "thiserror",
@@ -805,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-vk"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "ash",
  "drm-fourcc",
@@ -950,7 +951,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hypr-capture"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
@@ -966,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-input"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
@@ -983,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-ipc"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "rustix 1.1.4",
  "serde",
@@ -995,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-wl"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
