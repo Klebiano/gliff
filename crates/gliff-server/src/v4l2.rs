@@ -461,26 +461,26 @@ pub fn probe_encoder() -> Option<V4l2DeviceInfo> {
     if std::env::var("GLIFF_V4L2").ok().as_deref() == Some("0") {
         return None;
     }
-    for i in 0..32 {
+    encoder_devices(None).next()
+}
+
+fn encoder_devices(skip: Option<&Path>) -> impl Iterator<Item = V4l2DeviceInfo> + '_ {
+    (0..32).filter_map(move |i| {
         let path = PathBuf::from(format!("/dev/video{i}"));
-        if !path.exists() {
-            continue;
+        if skip == Some(path.as_path()) || !path.exists() {
+            return None;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
+        let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
         let fd = file.as_raw_fd();
         let mut cap: V4l2Capability = zeroed();
-        if ioctl_val(fd, VIDIOC_QUERYCAP, &mut cap).is_err() {
-            continue;
-        }
+        ioctl_val(fd, VIDIOC_QUERYCAP, &mut cap).ok()?;
         let caps = if cap.capabilities & V4L2_CAP_DEVICE_CAPS != 0 {
             cap.device_caps
         } else {
             cap.capabilities
         };
         if caps & V4L2_CAP_STREAMING == 0 {
-            continue;
+            return None;
         }
 
         let candidates = [
@@ -528,8 +528,43 @@ pub fn probe_encoder() -> Option<V4l2DeviceInfo> {
                 max_size,
             });
         }
+        None
+    })
+}
+
+// A device can pass QUERYCAP and report EBUSY only on the second STREAMON.
+// Probe alternatives lazily so a working encoder never opens another device.
+fn open_available<T>(
+    first: &V4l2DeviceInfo,
+    alternatives: impl Iterator<Item = V4l2DeviceInfo>,
+    mut open: impl FnMut(&V4l2DeviceInfo) -> Result<T>,
+) -> Result<T> {
+    let error = match open(first) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        != Some(libc::EBUSY)
+    {
+        return Err(error);
     }
-    None
+    for device in alternatives {
+        if device.mplane != first.mplane
+            || device.output_fourcc != first.output_fourcc
+            || device.max_size != first.max_size
+        {
+            continue;
+        }
+        match open(&device) {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                tracing::debug!(device = %device.path.display(), error = %e, "alternate V4L2 encoder unavailable")
+            }
+        }
+    }
+    Err(error)
 }
 
 /// Ask the V4L2 driver via `VIDIOC_TRY_FMT` what size it accepts so the coded
@@ -766,6 +801,28 @@ impl V4l2Encoder {
         bitrate: u32,
         framerate: u32,
     ) -> Result<Self> {
+        open_available(info, encoder_devices(Some(&info.path)), |device| {
+            Self::open_device(
+                device,
+                render_node,
+                width,
+                height,
+                bitrate,
+                framerate,
+                device.path != info.path,
+            )
+        })
+    }
+
+    fn open_device(
+        info: &V4l2DeviceInfo,
+        render_node: Option<&Path>,
+        width: u32,
+        height: u32,
+        bitrate: u32,
+        framerate: u32,
+        alternate: bool,
+    ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -805,6 +862,10 @@ impl V4l2Encoder {
                 (p.width, p.height, s, s, 1)
             }
         };
+
+        if alternate && (actual_w, actual_h) != (width, height) {
+            bail!("alternate V4L2 encoder changed the negotiated stream dimensions");
+        }
 
         // Best-effort crop selection for drivers that honour H.264 SPS crop
         // (e.g. 1920x1080 coded inside 1920x1088).
@@ -1451,6 +1512,52 @@ mod tests {
     use super::*;
 
     type ColorCase = ([u8; 4], (u8, u8, u8));
+
+    #[test]
+    fn only_busy_encoders_probe_another_device() {
+        let first = V4l2DeviceInfo {
+            path: "video20".into(),
+            mplane: true,
+            output_fourcc: V4L2_PIX_FMT_NV12,
+            max_size: (4096, 4096),
+        };
+        let unused = || std::iter::from_fn(|| panic!("unexpected probe"));
+        assert!(open_available(&first, unused(), |_| Ok(())).is_ok());
+        let failure = |errno| -> Result<()> {
+            Err(std::io::Error::from_raw_os_error(errno)).context("V4L2 STREAMON CAPTURE")
+        };
+        assert!(open_available(&first, unused(), |_| failure(libc::EIO)).is_err());
+
+        let mut incompatible = first.clone();
+        incompatible.path = "video21".into();
+        incompatible.mplane = false;
+        let mut second = first.clone();
+        second.path = "video22".into();
+        let mut attempts = Vec::new();
+        open_available(
+            &first,
+            [incompatible, second.clone()].into_iter(),
+            |device| {
+                attempts.push(device.path.clone());
+                if device.path == first.path {
+                    failure(libc::EBUSY)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [first.path.clone(), second.path.clone()]);
+        let error =
+            open_available(&first, std::iter::once(second), |_| failure(libc::EBUSY)).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EBUSY)
+        );
+    }
 
     #[test]
     fn wait_ready_handles_silence_data_and_disconnect() {
