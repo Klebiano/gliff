@@ -14,8 +14,10 @@
 use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use gliff_vk::EncodedFrame;
@@ -54,6 +56,19 @@ const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 const V4L2_BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Conversion failed before either queue was touched. It is safe to retry
+// through shared memory using the same encoder only in this case.
+#[derive(Debug)]
+pub struct DmabufConversion;
+
+impl std::fmt::Display for DmabufConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("V4L2 dmabuf conversion failed")
+    }
+}
 
 const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
@@ -317,6 +332,79 @@ fn ioctl_val<T>(fd: RawFd, req: libc::c_ulong, arg: &mut T) -> std::io::Result<(
     } else {
         Ok(())
     }
+}
+
+fn wait_ready(fd: RawFd, events: libc::c_short, deadline: Instant) -> std::io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: pfd points to one initialized descriptor for the duration of poll.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if rc == 0 {
+            continue;
+        }
+        if pfd.revents & events == 0 {
+            return Err(std::io::Error::other(format!(
+                "V4L2 poll returned {:#x}",
+                pfd.revents
+            )));
+        }
+        return Ok(());
+    }
+}
+
+fn dequeue(fd: RawFd, buf: &mut V4l2Buffer, index: usize, deadline: Instant) -> Result<()> {
+    let events = match buf.buf_type {
+        V4L2_BUF_TYPE_VIDEO_OUTPUT | V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE => libc::POLLOUT,
+        _ => libc::POLLIN,
+    };
+    loop {
+        match ioctl_val(fd, VIDIOC_DQBUF, buf) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_ready(fd, events, deadline)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // There is exactly one buffer outstanding per queue.
+    if buf.index as usize != index || buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
+        bail!(
+            "unexpected V4L2 buffer {} (expected {index}), flags {:#x}",
+            buf.index,
+            buf.flags
+        );
+    }
+    Ok(())
+}
+
+fn coded_frame(plane: &MmapPlane, start: usize, end: usize) -> Result<Vec<u8>> {
+    if start >= end || end > plane.len {
+        bail!(
+            "invalid V4L2 coded range {start}..{end} for {} bytes",
+            plane.len
+        );
+    }
+    // SAFETY: CAPTURE has been dequeued, and the nonempty range is in the mapping.
+    Ok(unsafe { std::slice::from_raw_parts(plane.ptr.add(start), end - start) }.to_vec())
 }
 
 fn has_format(fd: RawFd, buf_type: u32, fourcc: u32) -> bool {
@@ -681,6 +769,7 @@ impl V4l2Encoder {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&info.path)
             .with_context(|| format!("open V4L2 encoder {}", info.path.display()))?;
         let fd = file.as_raw_fd();
@@ -902,7 +991,8 @@ impl V4l2Encoder {
             .egl
             .as_mut()
             .context("V4L2 EGL dmabuf converter is not active")?;
-        egl.convert_dmabuf(idx, buffer_key, info, transform)?;
+        egl.convert_dmabuf(idx, buffer_key, info, transform)
+            .context(DmabufConversion)?;
         let plane_bytes = self.output_plane_bytes();
         self.queue_and_encode(idx, cap_idx, &plane_bytes, force_keyframe)
     }
@@ -977,6 +1067,7 @@ impl V4l2Encoder {
         }
 
         let ts_usec = (self.frame_idx * 16_666) as i64;
+        let deadline = Instant::now() + FRAME_TIMEOUT;
         if self.mplane {
             let mut out_planes_arr = [zeroed::<V4l2Plane>(); 2];
             for (p, plane) in out_planes_arr.iter_mut().enumerate().take(self.out_planes) {
@@ -1008,7 +1099,7 @@ impl V4l2Encoder {
             dq_out.memory = V4L2_MEMORY_MMAP;
             dq_out.m = dq_out_planes.as_mut_ptr() as u64;
             dq_out.length = self.out_planes as u32;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_out).context("V4L2 DQBUF OUTPUT_MPLANE")?;
+            dequeue(fd, &mut dq_out, idx, deadline).context("V4L2 DQBUF OUTPUT_MPLANE")?;
 
             let mut dq_cap_planes = [zeroed::<V4l2Plane>(); 1];
             let mut dq_cap: V4l2Buffer = zeroed();
@@ -1016,18 +1107,11 @@ impl V4l2Encoder {
             dq_cap.memory = V4L2_MEMORY_MMAP;
             dq_cap.m = dq_cap_planes.as_mut_ptr() as u64;
             dq_cap.length = 1;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_cap).context("V4L2 DQBUF CAPTURE_MPLANE")?;
+            dequeue(fd, &mut dq_cap, cap_idx, deadline).context("V4L2 DQBUF CAPTURE_MPLANE")?;
 
-            let cidx = dq_cap.index as usize;
             let offset = dq_cap_planes[0].data_offset as usize;
             let bytesused = dq_cap_planes[0].bytesused as usize;
-            let cap_plane = &self.cap_bufs[cidx].planes[0];
-            let start = offset.min(cap_plane.len);
-            let end = bytesused.min(cap_plane.len).max(start);
-            // SAFETY: `cidx` was just dequeued from the kernel and `start <= end <= len`.
-            let coded =
-                unsafe { std::slice::from_raw_parts(cap_plane.ptr.add(start), end - start) };
-            let main = coded.to_vec();
+            let main = coded_frame(&self.cap_bufs[cap_idx].planes[0], offset, bytesused)?;
             let keyframe = (dq_cap.flags & V4L2_BUF_FLAG_KEYFRAME) != 0 || self.frame_idx == 0;
             self.frame_idx += 1;
             Ok(EncodedFrame {
@@ -1053,19 +1137,18 @@ impl V4l2Encoder {
             let mut dq_out: V4l2Buffer = zeroed();
             dq_out.buf_type = self.out_type;
             dq_out.memory = V4L2_MEMORY_MMAP;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_out).context("V4L2 DQBUF OUTPUT")?;
+            dequeue(fd, &mut dq_out, idx, deadline).context("V4L2 DQBUF OUTPUT")?;
 
             let mut dq_cap: V4l2Buffer = zeroed();
             dq_cap.buf_type = self.cap_type;
             dq_cap.memory = V4L2_MEMORY_MMAP;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_cap).context("V4L2 DQBUF CAPTURE")?;
+            dequeue(fd, &mut dq_cap, cap_idx, deadline).context("V4L2 DQBUF CAPTURE")?;
 
-            let cidx = dq_cap.index as usize;
-            let cap_plane = &self.cap_bufs[cidx].planes[0];
-            let used = (dq_cap.bytesused as usize).min(cap_plane.len);
-            // SAFETY: `cidx` was just dequeued from the kernel and `used <= len`.
-            let coded = unsafe { std::slice::from_raw_parts(cap_plane.ptr, used) };
-            let main = coded.to_vec();
+            let main = coded_frame(
+                &self.cap_bufs[cap_idx].planes[0],
+                0,
+                dq_cap.bytesused as usize,
+            )?;
             let keyframe = (dq_cap.flags & V4L2_BUF_FLAG_KEYFRAME) != 0 || self.frame_idx == 0;
             self.frame_idx += 1;
             Ok(EncodedFrame {
@@ -1368,6 +1451,60 @@ mod tests {
     use super::*;
 
     type ColorCase = ([u8; 4], (u8, u8, u8));
+
+    #[test]
+    fn wait_ready_handles_silence_data_and_disconnect() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = reader.as_raw_fd();
+        let end = Instant::now() + Duration::from_millis(8);
+        let error = wait_ready(fd, libc::POLLIN, end).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= end);
+        wait_ready(
+            writer.as_raw_fd(),
+            libc::POLLOUT,
+            Instant::now() + FRAME_TIMEOUT,
+        )
+        .unwrap();
+        writer.write_all(&[1]).unwrap();
+        wait_ready(fd, libc::POLLIN, Instant::now() + FRAME_TIMEOUT).unwrap();
+        drop(reader);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let err = wait_ready(
+            reader.as_raw_fd(),
+            libc::POLLIN,
+            Instant::now() + FRAME_TIMEOUT,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn coded_frame_checks_offset_and_payload_before_copying() {
+        // SAFETY: create a private page which MmapPlane will unmap on drop.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        let plane = MmapPlane {
+            ptr: raw.cast(),
+            len: 4096,
+        };
+        assert_eq!(coded_frame(&plane, 4090, 4096).unwrap(), vec![0; 6]);
+        for (start, end) in [(0, 0), (2, 2), (3, 2), (4096, 4097), (0, usize::MAX)] {
+            assert!(coded_frame(&plane, start, end).is_err());
+        }
+    }
 
     #[test]
     fn disable_reordering_checks_the_value_the_driver_kept() {
