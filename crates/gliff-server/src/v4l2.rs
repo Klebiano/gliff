@@ -70,6 +70,7 @@ const V4L2_QUANTIZATION_LIM_RANGE: u32 = 2;
 
 // V4L2 controls (from linux/v4l2-controls.h).
 const V4L2_CID_MIN_BUFFERS_FOR_OUTPUT: u32 = 0x0098_0928;
+const V4L2_CID_MPEG_VIDEO_B_FRAMES: u32 = 0x0099_09ca;
 const V4L2_CID_MPEG_VIDEO_GOP_SIZE: u32 = 0x0099_09cb;
 const V4L2_CID_MPEG_VIDEO_BITRATE_MODE: u32 = 0x0099_09ce;
 const V4L2_CID_MPEG_VIDEO_BITRATE: u32 = 0x0099_09cf;
@@ -780,6 +781,7 @@ impl V4l2Encoder {
         apply_framerate(fd, out_type, framerate);
         apply_rate_controls(fd, width, height, bitrate, framerate);
         set_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 120);
+        disable_reordering(|req, ctrl| ioctl_val(fd, req, ctrl))?;
 
         // 4. Request and mmap buffers on OUTPUT and CAPTURE (honouring driver minimum).
         let mut min_ctrl = V4l2Control {
@@ -1195,6 +1197,26 @@ fn mmap_region(fd: RawFd, len: usize, offset: u64) -> Result<MmapPlane> {
     })
 }
 
+// queue_and_encode waits for a coded picture before sending the next one.
+// A driver that queues B-frames can hold that picture until more input arrives.
+// Some encoders have no B-frame control or already use a fixed low-delay mode.
+fn disable_reordering(
+    mut ioctl: impl FnMut(libc::c_ulong, &mut V4l2Control) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut ctrl = V4l2Control {
+        id: V4L2_CID_MPEG_VIDEO_B_FRAMES,
+        value: 0,
+    };
+    let _ = ioctl(VIDIOC_S_CTRL, &mut ctrl);
+    if ioctl(VIDIOC_G_CTRL, &mut ctrl).is_ok() && ctrl.value != 0 {
+        bail!(
+            "V4L2 encoder requires {} B-frames, expected none",
+            ctrl.value
+        );
+    }
+    Ok(())
+}
+
 fn apply_framerate(fd: RawFd, out_type: u32, framerate: u32) {
     let mut parm: V4l2StreamParm = zeroed();
     parm.buf_type = out_type;
@@ -1346,6 +1368,42 @@ mod tests {
     use super::*;
 
     type ColorCase = ([u8; 4], (u8, u8, u8));
+
+    #[test]
+    fn disable_reordering_checks_the_value_the_driver_kept() {
+        // Drivers can acknowledge a value but clamp it, or expose a read-only zero.
+        for (writable, reported, usable) in [
+            (true, Some(0), true),
+            (true, Some(3), false),
+            (false, Some(3), false),
+            (false, Some(0), true),
+            (false, None, true),
+        ] {
+            let mut requests = Vec::new();
+            let result = disable_reordering(|req, ctrl| {
+                requests.push(req);
+                assert_eq!(ctrl.id, V4L2_CID_MPEG_VIDEO_B_FRAMES);
+                match req {
+                    VIDIOC_S_CTRL => {
+                        assert_eq!(ctrl.value, 0);
+                        if writable {
+                            return Ok(());
+                        }
+                    }
+                    VIDIOC_G_CTRL => {
+                        if let Some(value) = reported {
+                            ctrl.value = value;
+                            return Ok(());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            });
+            assert_eq!(requests, [VIDIOC_S_CTRL, VIDIOC_G_CTRL]);
+            assert_eq!(result.is_ok(), usable);
+        }
+    }
 
     #[test]
     fn bgra_to_nv12_uses_bt709_limited_range() {
