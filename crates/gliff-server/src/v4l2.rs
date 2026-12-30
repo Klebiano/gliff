@@ -257,6 +257,13 @@ struct V4l2Buffer {
     _pad1: u32,
 }
 
+impl V4l2Buffer {
+    fn set_timestamp(&mut self, elapsed: Duration) {
+        self.timestamp_sec = elapsed.as_secs() as i64;
+        self.timestamp_usec = elapsed.subsec_micros().into();
+    }
+}
+
 #[repr(C)]
 struct V4l2ExportBuffer {
     buf_type: u32,
@@ -789,6 +796,7 @@ pub struct V4l2Encoder {
     cap_bufs: Vec<MmapBuf>,
     egl: Option<EglNv12Converter>,
     frame_idx: u64,
+    stream_start: Instant,
     streaming: bool,
 }
 
@@ -1012,6 +1020,7 @@ impl V4l2Encoder {
             cap_bufs,
             egl,
             frame_idx: 0,
+            stream_start: Instant::now(),
             streaming: true,
         })
     }
@@ -1127,8 +1136,9 @@ impl V4l2Encoder {
             let _ = ioctl_val(fd, VIDIOC_S_CTRL, &mut ctrl);
         }
 
-        let ts_usec = (self.frame_idx * 16_666) as i64;
-        let deadline = Instant::now() + FRAME_TIMEOUT;
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.stream_start);
+        let deadline = now + FRAME_TIMEOUT;
         if self.mplane {
             let mut out_planes_arr = [zeroed::<V4l2Plane>(); 2];
             for (p, plane) in out_planes_arr.iter_mut().enumerate().take(self.out_planes) {
@@ -1141,7 +1151,7 @@ impl V4l2Encoder {
             out_buf.memory = V4L2_MEMORY_MMAP;
             out_buf.m = out_planes_arr.as_mut_ptr() as u64;
             out_buf.length = self.out_planes as u32;
-            out_buf.timestamp_usec = ts_usec;
+            out_buf.set_timestamp(elapsed);
             ioctl_val(fd, VIDIOC_QBUF, &mut out_buf).context("V4L2 QBUF OUTPUT_MPLANE")?;
 
             let mut cap_planes_arr = [zeroed::<V4l2Plane>(); 1];
@@ -1186,7 +1196,7 @@ impl V4l2Encoder {
             out_buf.buf_type = self.out_type;
             out_buf.memory = V4L2_MEMORY_MMAP;
             out_buf.bytesused = plane_bytes[0];
-            out_buf.timestamp_usec = ts_usec;
+            out_buf.set_timestamp(elapsed);
             ioctl_val(fd, VIDIOC_QBUF, &mut out_buf).context("V4L2 QBUF OUTPUT")?;
 
             let mut cap_buf: V4l2Buffer = zeroed();
@@ -1512,6 +1522,21 @@ mod tests {
     use super::*;
 
     type ColorCase = ([u8; 4], (u8, u8, u8));
+
+    #[test]
+    fn buffer_time_keeps_only_the_fraction_in_microseconds() {
+        let mut buffer: V4l2Buffer = zeroed();
+        for (micros, expected) in [
+            (0, (0, 0)),
+            (999_999, (0, 999_999)),
+            (1_000_000, (1, 0)),
+            (1_016_626, (1, 16_626)),
+            (86_400_123_456, (86_400, 123_456)),
+        ] {
+            buffer.set_timestamp(Duration::from_micros(micros));
+            assert_eq!((buffer.timestamp_sec, buffer.timestamp_usec), expected);
+        }
+    }
 
     #[test]
     fn only_busy_encoders_probe_another_device() {
