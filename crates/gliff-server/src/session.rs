@@ -1243,14 +1243,25 @@ impl Session {
         let t0 = Instant::now();
         let encoded = match self.encoder.encode(frame, self.stream, key) {
             Ok(e) => e,
-            Err(e) if matches!(&self.encoder, VideoEncoder::V4l2(enc) if !frame.buffer.is_shm() && enc.supports_dmabuf()) =>
-            {
-                tracing::warn!(error = %format!("{e:#}"), "V4L2 zero-copy dmabuf encode failed; switching capture to wl_shm and CPU conversion");
-                if let VideoEncoder::V4l2(enc) = &mut self.encoder {
-                    enc.disable_dmabuf();
+            Err(e) => {
+                match &mut self.encoder {
+                    VideoEncoder::V4l2(enc) if e.is::<crate::v4l2::DmabufConversion>() => {
+                        tracing::warn!(error = %format!("{e:#}"), "switching V4L2 conversion to shared memory");
+                        enc.disable_dmabuf();
+                    }
+                    VideoEncoder::V4l2(_) => {
+                        // A queue can still own the input. Drop both queues before
+                        // accepting another frame, including after a successful encode.
+                        tracing::warn!(error = %format!("{e:#}"), "V4L2 encode failed; falling back to the CPU pipeline");
+                        self.fall_back_to_cpu()?;
+                    }
+                    _ if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
+                        tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
+                        self.fall_back_to_cpu()?;
+                    }
+                    _ => return Err(e),
                 }
-                // A tiled dmabuf may not be CPU-mappable; switch the capture
-                // ring to wl_shm and wait for a fresh shared-memory frame.
+                // A tiled dmabuf may not be CPU-mappable. Request a fresh frame.
                 self.require_shm = true;
                 self.pending = None;
                 self.last_frame = None;
@@ -1261,22 +1272,6 @@ impl Session {
                 self.capture_asked = true;
                 return Ok(None);
             }
-            Err(e) if matches!(self.video, VideoTier::Gpu(_)) && !self.gpu_encoded => {
-                tracing::warn!(error = %format!("{e:#}"), "the first GPU encode failed; falling back to the CPU pipeline");
-                self.fall_back_to_cpu()?;
-                // A tiled NVIDIA dmabuf cannot be read by the CPU. Replace
-                // the capture ring and wait for a fresh shared-memory frame.
-                self.require_shm = true;
-                self.pending = None;
-                self.last_frame = None;
-                self.refines = MAX_REFINES;
-                self.want_keyframe = true;
-                self.encode_us = 0.0;
-                self.capturer().use_shm()?;
-                self.capture_asked = true;
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
         };
         self.gpu_encoded = true;
         let enc_us = t0.elapsed().as_micros();

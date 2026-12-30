@@ -14,8 +14,10 @@
 use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use gliff_vk::EncodedFrame;
@@ -54,6 +56,19 @@ const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 const V4L2_BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Conversion failed before either queue was touched. It is safe to retry
+// through shared memory using the same encoder only in this case.
+#[derive(Debug)]
+pub struct DmabufConversion;
+
+impl std::fmt::Display for DmabufConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("V4L2 dmabuf conversion failed")
+    }
+}
 
 const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
@@ -70,6 +85,7 @@ const V4L2_QUANTIZATION_LIM_RANGE: u32 = 2;
 
 // V4L2 controls (from linux/v4l2-controls.h).
 const V4L2_CID_MIN_BUFFERS_FOR_OUTPUT: u32 = 0x0098_0928;
+const V4L2_CID_MPEG_VIDEO_B_FRAMES: u32 = 0x0099_09ca;
 const V4L2_CID_MPEG_VIDEO_GOP_SIZE: u32 = 0x0099_09cb;
 const V4L2_CID_MPEG_VIDEO_BITRATE_MODE: u32 = 0x0099_09ce;
 const V4L2_CID_MPEG_VIDEO_BITRATE: u32 = 0x0099_09cf;
@@ -241,6 +257,13 @@ struct V4l2Buffer {
     _pad1: u32,
 }
 
+impl V4l2Buffer {
+    fn set_timestamp(&mut self, elapsed: Duration) {
+        self.timestamp_sec = elapsed.as_secs() as i64;
+        self.timestamp_usec = elapsed.subsec_micros().into();
+    }
+}
+
 #[repr(C)]
 struct V4l2ExportBuffer {
     buf_type: u32,
@@ -318,6 +341,79 @@ fn ioctl_val<T>(fd: RawFd, req: libc::c_ulong, arg: &mut T) -> std::io::Result<(
     }
 }
 
+fn wait_ready(fd: RawFd, events: libc::c_short, deadline: Instant) -> std::io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: pfd points to one initialized descriptor for the duration of poll.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if rc == 0 {
+            continue;
+        }
+        if pfd.revents & events == 0 {
+            return Err(std::io::Error::other(format!(
+                "V4L2 poll returned {:#x}",
+                pfd.revents
+            )));
+        }
+        return Ok(());
+    }
+}
+
+fn dequeue(fd: RawFd, buf: &mut V4l2Buffer, index: usize, deadline: Instant) -> Result<()> {
+    let events = match buf.buf_type {
+        V4L2_BUF_TYPE_VIDEO_OUTPUT | V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE => libc::POLLOUT,
+        _ => libc::POLLIN,
+    };
+    loop {
+        match ioctl_val(fd, VIDIOC_DQBUF, buf) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_ready(fd, events, deadline)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline => {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // There is exactly one buffer outstanding per queue.
+    if buf.index as usize != index || buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
+        bail!(
+            "unexpected V4L2 buffer {} (expected {index}), flags {:#x}",
+            buf.index,
+            buf.flags
+        );
+    }
+    Ok(())
+}
+
+fn coded_frame(plane: &MmapPlane, start: usize, end: usize) -> Result<Vec<u8>> {
+    if start >= end || end > plane.len {
+        bail!(
+            "invalid V4L2 coded range {start}..{end} for {} bytes",
+            plane.len
+        );
+    }
+    // SAFETY: CAPTURE has been dequeued, and the nonempty range is in the mapping.
+    Ok(unsafe { std::slice::from_raw_parts(plane.ptr.add(start), end - start) }.to_vec())
+}
+
 fn has_format(fd: RawFd, buf_type: u32, fourcc: u32) -> bool {
     for index in 0..32 {
         let mut desc: V4l2FmtDesc = zeroed();
@@ -372,26 +468,26 @@ pub fn probe_encoder() -> Option<V4l2DeviceInfo> {
     if std::env::var("GLIFF_V4L2").ok().as_deref() == Some("0") {
         return None;
     }
-    for i in 0..32 {
+    encoder_devices(None).next()
+}
+
+fn encoder_devices(skip: Option<&Path>) -> impl Iterator<Item = V4l2DeviceInfo> + '_ {
+    (0..32).filter_map(move |i| {
         let path = PathBuf::from(format!("/dev/video{i}"));
-        if !path.exists() {
-            continue;
+        if skip == Some(path.as_path()) || !path.exists() {
+            return None;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
+        let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
         let fd = file.as_raw_fd();
         let mut cap: V4l2Capability = zeroed();
-        if ioctl_val(fd, VIDIOC_QUERYCAP, &mut cap).is_err() {
-            continue;
-        }
+        ioctl_val(fd, VIDIOC_QUERYCAP, &mut cap).ok()?;
         let caps = if cap.capabilities & V4L2_CAP_DEVICE_CAPS != 0 {
             cap.device_caps
         } else {
             cap.capabilities
         };
         if caps & V4L2_CAP_STREAMING == 0 {
-            continue;
+            return None;
         }
 
         let candidates = [
@@ -439,8 +535,43 @@ pub fn probe_encoder() -> Option<V4l2DeviceInfo> {
                 max_size,
             });
         }
+        None
+    })
+}
+
+// A device can pass QUERYCAP and report EBUSY only on the second STREAMON.
+// Probe alternatives lazily so a working encoder never opens another device.
+fn open_available<T>(
+    first: &V4l2DeviceInfo,
+    alternatives: impl Iterator<Item = V4l2DeviceInfo>,
+    mut open: impl FnMut(&V4l2DeviceInfo) -> Result<T>,
+) -> Result<T> {
+    let error = match open(first) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        != Some(libc::EBUSY)
+    {
+        return Err(error);
     }
-    None
+    for device in alternatives {
+        if device.mplane != first.mplane
+            || device.output_fourcc != first.output_fourcc
+            || device.max_size != first.max_size
+        {
+            continue;
+        }
+        match open(&device) {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                tracing::debug!(device = %device.path.display(), error = %e, "alternate V4L2 encoder unavailable")
+            }
+        }
+    }
+    Err(error)
 }
 
 /// Ask the V4L2 driver via `VIDIOC_TRY_FMT` what size it accepts so the coded
@@ -665,6 +796,7 @@ pub struct V4l2Encoder {
     cap_bufs: Vec<MmapBuf>,
     egl: Option<EglNv12Converter>,
     frame_idx: u64,
+    stream_start: Instant,
     streaming: bool,
 }
 
@@ -677,9 +809,32 @@ impl V4l2Encoder {
         bitrate: u32,
         framerate: u32,
     ) -> Result<Self> {
+        open_available(info, encoder_devices(Some(&info.path)), |device| {
+            Self::open_device(
+                device,
+                render_node,
+                width,
+                height,
+                bitrate,
+                framerate,
+                device.path != info.path,
+            )
+        })
+    }
+
+    fn open_device(
+        info: &V4l2DeviceInfo,
+        render_node: Option<&Path>,
+        width: u32,
+        height: u32,
+        bitrate: u32,
+        framerate: u32,
+        alternate: bool,
+    ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&info.path)
             .with_context(|| format!("open V4L2 encoder {}", info.path.display()))?;
         let fd = file.as_raw_fd();
@@ -715,6 +870,10 @@ impl V4l2Encoder {
                 (p.width, p.height, s, s, 1)
             }
         };
+
+        if alternate && (actual_w, actual_h) != (width, height) {
+            bail!("alternate V4L2 encoder changed the negotiated stream dimensions");
+        }
 
         // Best-effort crop selection for drivers that honour H.264 SPS crop
         // (e.g. 1920x1080 coded inside 1920x1088).
@@ -780,6 +939,7 @@ impl V4l2Encoder {
         apply_framerate(fd, out_type, framerate);
         apply_rate_controls(fd, width, height, bitrate, framerate);
         set_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 120);
+        disable_reordering(|req, ctrl| ioctl_val(fd, req, ctrl))?;
 
         // 4. Request and mmap buffers on OUTPUT and CAPTURE (honouring driver minimum).
         let mut min_ctrl = V4l2Control {
@@ -860,6 +1020,7 @@ impl V4l2Encoder {
             cap_bufs,
             egl,
             frame_idx: 0,
+            stream_start: Instant::now(),
             streaming: true,
         })
     }
@@ -900,7 +1061,8 @@ impl V4l2Encoder {
             .egl
             .as_mut()
             .context("V4L2 EGL dmabuf converter is not active")?;
-        egl.convert_dmabuf(idx, buffer_key, info, transform)?;
+        egl.convert_dmabuf(idx, buffer_key, info, transform)
+            .context(DmabufConversion)?;
         let plane_bytes = self.output_plane_bytes();
         self.queue_and_encode(idx, cap_idx, &plane_bytes, force_keyframe)
     }
@@ -974,7 +1136,9 @@ impl V4l2Encoder {
             let _ = ioctl_val(fd, VIDIOC_S_CTRL, &mut ctrl);
         }
 
-        let ts_usec = (self.frame_idx * 16_666) as i64;
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.stream_start);
+        let deadline = now + FRAME_TIMEOUT;
         if self.mplane {
             let mut out_planes_arr = [zeroed::<V4l2Plane>(); 2];
             for (p, plane) in out_planes_arr.iter_mut().enumerate().take(self.out_planes) {
@@ -987,7 +1151,7 @@ impl V4l2Encoder {
             out_buf.memory = V4L2_MEMORY_MMAP;
             out_buf.m = out_planes_arr.as_mut_ptr() as u64;
             out_buf.length = self.out_planes as u32;
-            out_buf.timestamp_usec = ts_usec;
+            out_buf.set_timestamp(elapsed);
             ioctl_val(fd, VIDIOC_QBUF, &mut out_buf).context("V4L2 QBUF OUTPUT_MPLANE")?;
 
             let mut cap_planes_arr = [zeroed::<V4l2Plane>(); 1];
@@ -1006,7 +1170,7 @@ impl V4l2Encoder {
             dq_out.memory = V4L2_MEMORY_MMAP;
             dq_out.m = dq_out_planes.as_mut_ptr() as u64;
             dq_out.length = self.out_planes as u32;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_out).context("V4L2 DQBUF OUTPUT_MPLANE")?;
+            dequeue(fd, &mut dq_out, idx, deadline).context("V4L2 DQBUF OUTPUT_MPLANE")?;
 
             let mut dq_cap_planes = [zeroed::<V4l2Plane>(); 1];
             let mut dq_cap: V4l2Buffer = zeroed();
@@ -1014,18 +1178,11 @@ impl V4l2Encoder {
             dq_cap.memory = V4L2_MEMORY_MMAP;
             dq_cap.m = dq_cap_planes.as_mut_ptr() as u64;
             dq_cap.length = 1;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_cap).context("V4L2 DQBUF CAPTURE_MPLANE")?;
+            dequeue(fd, &mut dq_cap, cap_idx, deadline).context("V4L2 DQBUF CAPTURE_MPLANE")?;
 
-            let cidx = dq_cap.index as usize;
             let offset = dq_cap_planes[0].data_offset as usize;
             let bytesused = dq_cap_planes[0].bytesused as usize;
-            let cap_plane = &self.cap_bufs[cidx].planes[0];
-            let start = offset.min(cap_plane.len);
-            let end = bytesused.min(cap_plane.len).max(start);
-            // SAFETY: `cidx` was just dequeued from the kernel and `start <= end <= len`.
-            let coded =
-                unsafe { std::slice::from_raw_parts(cap_plane.ptr.add(start), end - start) };
-            let main = coded.to_vec();
+            let main = coded_frame(&self.cap_bufs[cap_idx].planes[0], offset, bytesused)?;
             let keyframe = (dq_cap.flags & V4L2_BUF_FLAG_KEYFRAME) != 0 || self.frame_idx == 0;
             self.frame_idx += 1;
             Ok(EncodedFrame {
@@ -1039,7 +1196,7 @@ impl V4l2Encoder {
             out_buf.buf_type = self.out_type;
             out_buf.memory = V4L2_MEMORY_MMAP;
             out_buf.bytesused = plane_bytes[0];
-            out_buf.timestamp_usec = ts_usec;
+            out_buf.set_timestamp(elapsed);
             ioctl_val(fd, VIDIOC_QBUF, &mut out_buf).context("V4L2 QBUF OUTPUT")?;
 
             let mut cap_buf: V4l2Buffer = zeroed();
@@ -1051,19 +1208,18 @@ impl V4l2Encoder {
             let mut dq_out: V4l2Buffer = zeroed();
             dq_out.buf_type = self.out_type;
             dq_out.memory = V4L2_MEMORY_MMAP;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_out).context("V4L2 DQBUF OUTPUT")?;
+            dequeue(fd, &mut dq_out, idx, deadline).context("V4L2 DQBUF OUTPUT")?;
 
             let mut dq_cap: V4l2Buffer = zeroed();
             dq_cap.buf_type = self.cap_type;
             dq_cap.memory = V4L2_MEMORY_MMAP;
-            ioctl_val(fd, VIDIOC_DQBUF, &mut dq_cap).context("V4L2 DQBUF CAPTURE")?;
+            dequeue(fd, &mut dq_cap, cap_idx, deadline).context("V4L2 DQBUF CAPTURE")?;
 
-            let cidx = dq_cap.index as usize;
-            let cap_plane = &self.cap_bufs[cidx].planes[0];
-            let used = (dq_cap.bytesused as usize).min(cap_plane.len);
-            // SAFETY: `cidx` was just dequeued from the kernel and `used <= len`.
-            let coded = unsafe { std::slice::from_raw_parts(cap_plane.ptr, used) };
-            let main = coded.to_vec();
+            let main = coded_frame(
+                &self.cap_bufs[cap_idx].planes[0],
+                0,
+                dq_cap.bytesused as usize,
+            )?;
             let keyframe = (dq_cap.flags & V4L2_BUF_FLAG_KEYFRAME) != 0 || self.frame_idx == 0;
             self.frame_idx += 1;
             Ok(EncodedFrame {
@@ -1193,6 +1349,26 @@ fn mmap_region(fd: RawFd, len: usize, offset: u64) -> Result<MmapPlane> {
         ptr: ptr.cast(),
         len,
     })
+}
+
+// queue_and_encode waits for a coded picture before sending the next one.
+// A driver that queues B-frames can hold that picture until more input arrives.
+// Some encoders have no B-frame control or already use a fixed low-delay mode.
+fn disable_reordering(
+    mut ioctl: impl FnMut(libc::c_ulong, &mut V4l2Control) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut ctrl = V4l2Control {
+        id: V4L2_CID_MPEG_VIDEO_B_FRAMES,
+        value: 0,
+    };
+    let _ = ioctl(VIDIOC_S_CTRL, &mut ctrl);
+    if ioctl(VIDIOC_G_CTRL, &mut ctrl).is_ok() && ctrl.value != 0 {
+        bail!(
+            "V4L2 encoder requires {} B-frames, expected none",
+            ctrl.value
+        );
+    }
+    Ok(())
 }
 
 fn apply_framerate(fd: RawFd, out_type: u32, framerate: u32) {
@@ -1346,6 +1522,157 @@ mod tests {
     use super::*;
 
     type ColorCase = ([u8; 4], (u8, u8, u8));
+
+    #[test]
+    fn buffer_time_keeps_only_the_fraction_in_microseconds() {
+        let mut buffer: V4l2Buffer = zeroed();
+        for (micros, expected) in [
+            (0, (0, 0)),
+            (999_999, (0, 999_999)),
+            (1_000_000, (1, 0)),
+            (1_016_626, (1, 16_626)),
+            (86_400_123_456, (86_400, 123_456)),
+        ] {
+            buffer.set_timestamp(Duration::from_micros(micros));
+            assert_eq!((buffer.timestamp_sec, buffer.timestamp_usec), expected);
+        }
+    }
+
+    #[test]
+    fn only_busy_encoders_probe_another_device() {
+        let first = V4l2DeviceInfo {
+            path: "video20".into(),
+            mplane: true,
+            output_fourcc: V4L2_PIX_FMT_NV12,
+            max_size: (4096, 4096),
+        };
+        let unused = || std::iter::from_fn(|| panic!("unexpected probe"));
+        assert!(open_available(&first, unused(), |_| Ok(())).is_ok());
+        let failure = |errno| -> Result<()> {
+            Err(std::io::Error::from_raw_os_error(errno)).context("V4L2 STREAMON CAPTURE")
+        };
+        assert!(open_available(&first, unused(), |_| failure(libc::EIO)).is_err());
+
+        let mut incompatible = first.clone();
+        incompatible.path = "video21".into();
+        incompatible.mplane = false;
+        let mut second = first.clone();
+        second.path = "video22".into();
+        let mut attempts = Vec::new();
+        open_available(
+            &first,
+            [incompatible, second.clone()].into_iter(),
+            |device| {
+                attempts.push(device.path.clone());
+                if device.path == first.path {
+                    failure(libc::EBUSY)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [first.path.clone(), second.path.clone()]);
+        let error =
+            open_available(&first, std::iter::once(second), |_| failure(libc::EBUSY)).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EBUSY)
+        );
+    }
+
+    #[test]
+    fn wait_ready_handles_silence_data_and_disconnect() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = reader.as_raw_fd();
+        let end = Instant::now() + Duration::from_millis(8);
+        let error = wait_ready(fd, libc::POLLIN, end).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= end);
+        wait_ready(
+            writer.as_raw_fd(),
+            libc::POLLOUT,
+            Instant::now() + FRAME_TIMEOUT,
+        )
+        .unwrap();
+        writer.write_all(&[1]).unwrap();
+        wait_ready(fd, libc::POLLIN, Instant::now() + FRAME_TIMEOUT).unwrap();
+        drop(reader);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let err = wait_ready(
+            reader.as_raw_fd(),
+            libc::POLLIN,
+            Instant::now() + FRAME_TIMEOUT,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn coded_frame_checks_offset_and_payload_before_copying() {
+        // SAFETY: create a private page which MmapPlane will unmap on drop.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        let plane = MmapPlane {
+            ptr: raw.cast(),
+            len: 4096,
+        };
+        assert_eq!(coded_frame(&plane, 4090, 4096).unwrap(), vec![0; 6]);
+        for (start, end) in [(0, 0), (2, 2), (3, 2), (4096, 4097), (0, usize::MAX)] {
+            assert!(coded_frame(&plane, start, end).is_err());
+        }
+    }
+
+    #[test]
+    fn disable_reordering_checks_the_value_the_driver_kept() {
+        // Drivers can acknowledge a value but clamp it, or expose a read-only zero.
+        for (writable, reported, usable) in [
+            (true, Some(0), true),
+            (true, Some(3), false),
+            (false, Some(3), false),
+            (false, Some(0), true),
+            (false, None, true),
+        ] {
+            let mut requests = Vec::new();
+            let result = disable_reordering(|req, ctrl| {
+                requests.push(req);
+                assert_eq!(ctrl.id, V4L2_CID_MPEG_VIDEO_B_FRAMES);
+                match req {
+                    VIDIOC_S_CTRL => {
+                        assert_eq!(ctrl.value, 0);
+                        if writable {
+                            return Ok(());
+                        }
+                    }
+                    VIDIOC_G_CTRL => {
+                        if let Some(value) = reported {
+                            ctrl.value = value;
+                            return Ok(());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            });
+            assert_eq!(requests, [VIDIOC_S_CTRL, VIDIOC_G_CTRL]);
+            assert_eq!(result.is_ok(), usable);
+        }
+    }
 
     #[test]
     fn bgra_to_nv12_uses_bt709_limited_range() {
